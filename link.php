@@ -48,15 +48,16 @@ $currency = $settings['use_system_currency'] === 'true' && isset($global_setting
 
 // --- Reusable "Disabled" Page Function ---
 function cplg_show_disabled_page($title, $message, $settings) {
-    $page_title = $title;
-    $status_title = $title;
-    $status_message = $message;
+    $page_title = htmlspecialchars((string)$title, ENT_QUOTES, 'UTF-8');
+    $status_title = htmlspecialchars((string)$title, ENT_QUOTES, 'UTF-8');
+    $status_message = htmlspecialchars((string)$message, ENT_QUOTES, 'UTF-8');
     
+    $favicon_url = cplg_sanitize_http_url($settings['favicon_url'] ?? '');
     $favicon_link_html = '';
-    if (!empty($settings['favicon_url'])) {
-        $favicon_link_html = '<link rel="icon" href="' . htmlspecialchars($settings['favicon_url']) . '" type="image/png">';
+    if ($favicon_url !== '') {
+        $favicon_link_html = '<link rel="icon" href="' . htmlspecialchars($favicon_url, ENT_QUOTES, 'UTF-8') . '" type="image/png">';
     } else {
-        $favicon_link_html = '<link rel="icon" href="' . pp_get_site_url() . '/pp-content/plugins/modules/customizable-payment-link-generator/assets/icon.png" type="image/png">';
+        $favicon_link_html = '<link rel="icon" href="' . htmlspecialchars(pp_get_site_url(), ENT_QUOTES, 'UTF-8') . '/pp-content/plugins/modules/customizable-payment-link-generator/assets/icon.png" type="image/png">';
     }
 
     echo <<<HTML
@@ -83,8 +84,9 @@ function cplg_show_disabled_page($title, $message, $settings) {
     <div class="container status-container">
         <div class="text-center">
 HTML;
-    if (!empty($settings['logo_url'])) {
-        echo '<img src="' . htmlspecialchars($settings['logo_url']) . '" alt="Logo" class="logo-img">';
+    $safe_logo_url = cplg_sanitize_http_url($settings['logo_url'] ?? '');
+    if ($safe_logo_url !== '') {
+        echo '<img src="' . htmlspecialchars($safe_logo_url, ENT_QUOTES, 'UTF-8') . '" alt="Logo" class="logo-img">';
     }
     echo <<<HTML
         </div>
@@ -209,14 +211,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $min = (float)$settings['min_amount'];
         $max = (float)$settings['max_amount'];
 
-        if (empty($amount) || $amount <= 0) {
+        if (empty($amount) || !is_numeric($amount) || (float)$amount <= 0) {
             $errors[] = 'Invalid amount provided.';
-        }
-        if ($min > 0 && $amount < $min) {
-            $errors[] = 'Amount must be at least ' . $min . ' ' . $currency;
-        }
-        if ($max > 0 && $amount > $max) {
-            $errors[] = 'Amount must be no more than ' . $max . ' ' . $currency;
+        } else {
+            $amount = (float)$amount;
+            if ($min > 0 && $amount < $min) {
+                $errors[] = 'Amount must be at least ' . $min . ' ' . $currency;
+            }
+            if ($max > 0 && $amount > $max) {
+                $errors[] = 'Amount must be no more than ' . $max . ' ' . $currency;
+            }
         }
     }
 
@@ -362,10 +366,10 @@ if ($settings['amount_mode'] === 'custom') {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title><?php echo htmlspecialchars($settings['link_title']); ?></title>
-	<?php if (!empty($settings['favicon_url'])): ?>
-        <link rel="icon" href="<?php echo htmlspecialchars($settings['favicon_url']); ?>" type="image/png">
+	<?php $safe_page_favicon = cplg_sanitize_http_url($settings['favicon_url'] ?? ''); if ($safe_page_favicon !== ''): ?>
+        <link rel="icon" href="<?php echo htmlspecialchars($safe_page_favicon, ENT_QUOTES, 'UTF-8'); ?>" type="image/png">
     <?php else: ?>
-        <link rel="icon" href="<?php echo pp_get_site_url(); ?>/pp-content/plugins/modules/customizable-payment-link-generator/assets/icon.png" type="image/png">
+        <link rel="icon" href="<?php echo htmlspecialchars(pp_get_site_url(), ENT_QUOTES, 'UTF-8'); ?>/pp-content/plugins/modules/customizable-payment-link-generator/assets/icon.png" type="image/png">
     <?php endif; ?>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css" rel="stylesheet">
@@ -400,8 +404,8 @@ if ($settings['amount_mode'] === 'custom') {
 <body>
     <div class="container payment-container">
         <div class="text-center">
-            <?php if (!empty($settings['logo_url'])): ?>
-                <img src="<?php echo htmlspecialchars($settings['logo_url']); ?>" alt="Logo" class="logo-img">
+            <?php $safe_page_logo = cplg_sanitize_http_url($settings['logo_url'] ?? ''); if ($safe_page_logo !== ''): ?>
+                <img src="<?php echo htmlspecialchars($safe_page_logo, ENT_QUOTES, 'UTF-8'); ?>" alt="Logo" class="logo-img">
             <?php endif; ?>
         </div>
 
@@ -447,7 +451,7 @@ if ($settings['amount_mode'] === 'custom') {
                                min="<?php echo (float)$settings['min_amount'] > 0 ? (float)$settings['min_amount'] : '0.01'; ?>" 
                                <?php echo (float)$settings['max_amount'] > 0 ? 'max="' . (float)$settings['max_amount'] . '"' : ''; ?>
                                class="form-control" id="amount" name="amount" 
-                               placeholder="<?php echo $amount_placeholder; ?>" required>
+                               placeholder="<?php echo htmlspecialchars($amount_placeholder, ENT_QUOTES, 'UTF-8'); ?>" required>
                     </div>
                 <?php endif; ?>
 
@@ -573,8 +577,8 @@ if ($settings['amount_mode'] === 'custom') {
             
             const totalDueEl = document.getElementById('totalDue');
             const payButton = document.getElementById('payButton');
-            const currency = '<?php echo $currency; ?>';
-            const amountMode = '<?php echo $settings['amount_mode']; ?>';
+            const currency = <?php echo json_encode($currency); ?>;
+            const amountMode = <?php echo json_encode($settings['amount_mode']); ?>;
 
             let currentBaseAmount = <?php echo $initial_amount; ?>;
             let currentQuantity = 1;

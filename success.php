@@ -9,7 +9,8 @@ if (file_exists(__DIR__."/../../../../pp-config.php")) {
 require_once __DIR__ . '/functions.php';
 
 // Get transaction details
-$pp_id = $_GET['pp_id'] ?? null;
+$raw_pp_id = $_GET['pp_id'] ?? null;
+$pp_id = (is_string($raw_pp_id) && preg_match('/^[a-zA-Z0-9_-]+$/', $raw_pp_id)) ? $raw_pp_id : null;
 $transaction_details = null;
 $settings = null;
 $link_id = null;
@@ -65,19 +66,19 @@ if ($transaction_status === 'pending') {
 }
 
 
-if (!empty($settings['redirect_url'])) {
-    if (filter_var($settings['redirect_url'], FILTER_VALIDATE_URL)) {
-        header("Location: " . $settings['redirect_url']);
-        exit();
-    }
+$safe_redirect_url = cplg_sanitize_http_url($settings['redirect_url'] ?? '');
+if ($safe_redirect_url !== '') {
+    header("Location: " . $safe_redirect_url);
+    exit();
 }
 
 
 
-$payment_link = pp_get_site_url() . '/pp-content/plugins/modules/customizable-payment-link-generator/link.php?slug=' . $settings['link_slug'];
+$payment_link = pp_get_site_url() . '/pp-content/plugins/modules/customizable-payment-link-generator/link.php?slug=' . rawurlencode($settings['link_slug']);
 if ($settings['pretty_link_enabled'] === 'true' && !empty($settings['link_slug'])) {
     $payment_link = pp_get_site_url() . '/' . trim($settings['link_slug'], '/');
 }
+$payment_link_esc = htmlspecialchars($payment_link, ENT_QUOTES, 'UTF-8');
 
 ?>
 <!DOCTYPE html>
@@ -86,10 +87,10 @@ if ($settings['pretty_link_enabled'] === 'true' && !empty($settings['link_slug']
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Payment Successful</title>
-	<?php if (!empty($settings['favicon_url'])): ?>
-        <link rel="icon" href="<?php echo htmlspecialchars($settings['favicon_url']); ?>" type="image/png">
+	<?php $safe_favicon = cplg_sanitize_http_url($settings['favicon_url'] ?? ''); if ($safe_favicon !== ''): ?>
+        <link rel="icon" href="<?php echo htmlspecialchars($safe_favicon, ENT_QUOTES, 'UTF-8'); ?>" type="image/png">
     <?php else: ?>
-        <link rel="icon" href="<?php echo pp_get_site_url(); ?>/pp-content/plugins/modules/customizable-payment-link-generator/assets/icon.png" type="image/png">
+        <link rel="icon" href="<?php echo htmlspecialchars(pp_get_site_url(), ENT_QUOTES, 'UTF-8'); ?>/pp-content/plugins/modules/customizable-payment-link-generator/assets/icon.png" type="image/png">
     <?php endif; ?>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <style>
@@ -113,8 +114,8 @@ if ($settings['pretty_link_enabled'] === 'true' && !empty($settings['link_slug']
 <body>
     <div class="container status-container">
         <div class="text-center">
-            <?php if (!empty($settings['logo_url'])): ?>
-                <a href="<?php echo $payment_link; ?>"><img src="<?php echo htmlspecialchars($settings['logo_url']); ?>" alt="Logo" class="logo-img"></a>
+            <?php $safe_logo = cplg_sanitize_http_url($settings['logo_url'] ?? ''); if ($safe_logo !== ''): ?>
+                <a href="<?php echo $payment_link_esc; ?>"><img src="<?php echo htmlspecialchars($safe_logo, ENT_QUOTES, 'UTF-8'); ?>" alt="Logo" class="logo-img"></a>
             <?php endif; ?>
         </div>
         <div class="status-card">
@@ -138,7 +139,7 @@ if ($settings['pretty_link_enabled'] === 'true' && !empty($settings['link_slug']
             </ul>
             <?php endif; ?>
 
-            <a href="<?php echo $payment_link; ?>" class="btn btn-primary w-100">Make Another Payment</a>
+            <a href="<?php echo $payment_link_esc; ?>" class="btn btn-primary w-100">Make Another Payment</a>
         </div>
     </div>
 </body>

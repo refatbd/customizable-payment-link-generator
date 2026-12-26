@@ -7,7 +7,7 @@ global $cplg_db_checked;
 $cplg_db_checked = false;
 
 // --- Constants for Update Process ---
-define('CPLG_CURRENT_VERSION', '3.1.1');
+define('CPLG_CURRENT_VERSION', '3.1.2');
 define('CPLG_GITHUB_REPO', 'refatbd/customizable-payment-link-generator');
 define('CPLG_REFAT_SERVER_URL', 'https://wordpress.refat.ovh/api/update.php');
 define('CPLG_PLUGIN_SLUG', 'customizable-payment-link-generator');
@@ -281,6 +281,116 @@ function cplg_get_all_currencies() {
 }
 
 /**
+ * Validate that a URL uses http/https scheme only (prevents javascript:/data: injection).
+ */
+function cplg_sanitize_http_url($url) {
+    $url = trim((string)$url);
+    if ($url === '') {
+        return '';
+    }
+    $parts = parse_url($url);
+    if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host'])) {
+        return '';
+    }
+    $scheme = strtolower($parts['scheme']);
+    if (!in_array($scheme, ['http', 'https'], true)) {
+        return '';
+    }
+    $sanitized = filter_var($url, FILTER_SANITIZE_URL);
+    return ($sanitized && filter_var($sanitized, FILTER_VALIDATE_URL)) ? $sanitized : '';
+}
+
+/**
+ * Validate that a slug contains only safe path segments (no traversal or regex metacharacters).
+ */
+function cplg_normalize_slug($raw_slug) {
+    $slug = strtolower(trim((string)$raw_slug));
+    $slug = str_replace('\\', '/', $slug);
+    $slug = preg_replace('/[^a-z0-9_\-\/]/', '', $slug);
+    $segments = array_filter(explode('/', $slug), function($seg) {
+        return $seg !== '' && $seg !== '.' && $seg !== '..';
+    });
+    return implode('/', $segments);
+}
+
+/**
+ * Verify the current request comes from an authenticated PipraPay admin and same-origin (when headers present).
+ */
+function cplg_require_admin_request() {
+    global $global_user_login;
+
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+        http_response_code(405);
+        echo json_encode(['status' => false, 'message' => 'Method not allowed.']);
+        exit();
+    }
+
+    if (!isset($global_user_login) || $global_user_login !== true) {
+        http_response_code(403);
+        echo json_encode(['status' => false, 'message' => 'Unauthorized access.']);
+        exit();
+    }
+
+    // Same-origin CSRF defense (compatible with normal PipraPay admin AJAX requests).
+    $expected_host = strtolower(preg_replace('/:\d+$/', '', (string)($_SERVER['HTTP_HOST'] ?? '')));
+    foreach (['HTTP_ORIGIN', 'HTTP_REFERER'] as $header) {
+        if (!empty($_SERVER[$header])) {
+            $parsed_host = strtolower((string)(parse_url($_SERVER[$header], PHP_URL_HOST) ?? ''));
+            if ($expected_host !== '' && $parsed_host !== '' && !hash_equals($expected_host, $parsed_host)) {
+                http_response_code(403);
+                echo json_encode(['status' => false, 'message' => 'Cross-origin request rejected.']);
+                exit();
+            }
+            break;
+        }
+    }
+}
+
+/**
+ * Allow only HTTPS update downloads from trusted official hosts on standard port 443.
+ */
+function cplg_is_allowed_update_url($url) {
+    $url = trim((string)$url);
+    if ($url === '' || !filter_var($url, FILTER_VALIDATE_URL)) {
+        return false;
+    }
+    $parts = parse_url($url);
+    if (!is_array($parts)) {
+        return false;
+    }
+    if (strtolower($parts['scheme'] ?? '') !== 'https') {
+        return false;
+    }
+    if (isset($parts['user']) || isset($parts['pass'])) {
+        return false;
+    }
+    if (isset($parts['port']) && (int)$parts['port'] !== 443) {
+        return false;
+    }
+    $host = strtolower($parts['host'] ?? '');
+    $allowed_hosts = [
+        'github.com',
+        'api.github.com',
+        'codeload.github.com',
+        'objects.githubusercontent.com',
+        'wordpress.refat.ovh',
+    ];
+    return in_array($host, $allowed_hosts, true);
+}
+
+/**
+ * Format changelog text safely (escape HTML first, then apply minimal markdown formatting).
+ */
+function cplg_format_safe_changelog($raw_text) {
+    $safe = htmlspecialchars((string)$raw_text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    $safe = preg_replace('/^### (.*)$/m', '<h5>$1</h5>', $safe);
+    $safe = preg_replace('/\*\*(.*?)\*\*/', '<strong>$1</strong>', $safe);
+    $safe = preg_replace('/^[-*]\s+(.*)$/m', '<li>$1</li>', $safe);
+    $safe = nl2br($safe);
+    return str_replace(['<li><br />', '</h5><br />'], ['<li>', '</h5>'], $safe);
+}
+
+/**
  * Save (create or update) a link.
  */
 function cplg_save_link($data, $id = null, $is_setup = false) {
@@ -295,12 +405,10 @@ function cplg_save_link($data, $id = null, $is_setup = false) {
                          ? $global_setting_response['response'][0]['default_currency'] 
                          : 'USD';
     } else {
-        $link_currency = escape_string($data['link_currency']);
+        $link_currency = trim((string)($data['link_currency'] ?? 'USD'));
     }
 
-    $slug = strtolower($data['link_slug']);
-    $slug = preg_replace('/[^a-z0-9_\-.\/]/', '', $slug);
-    $slug = trim($slug, '/');
+    $slug = cplg_normalize_slug($data['link_slug'] ?? '');
     if (empty($slug)) {
         $slug = 'custom-payment-' . time();
     }
@@ -372,28 +480,28 @@ function cplg_save_link($data, $id = null, $is_setup = false) {
     $settings = [
         'link_slug' => $slug,
         'link_enabled' => isset($data['link_enabled']) ? 'true' : 'false',
-        'link_title' => escape_string($data['link_title']),
-        'link_description' => escape_string($data['link_description']),
+        'link_title' => trim((string)($data['link_title'] ?? '')),
+        'link_description' => trim((string)($data['link_description'] ?? '')),
         'use_system_currency' => $use_system_currency,
         'link_currency' => $link_currency,
-        'show_name_mode' => in_array($data['show_name_mode'], ['disabled', 'optional', 'required']) ? $data['show_name_mode'] : 'required',
-        'show_contact_mode' => in_array($data['show_contact_mode'], ['disabled', 'optional', 'required']) ? $data['show_contact_mode'] : 'required',
-        'logo_url' => filter_var($data['logo_url'], FILTER_SANITIZE_URL),
-        'favicon_url' => filter_var($data['favicon_url'], FILTER_SANITIZE_URL),
+        'show_name_mode' => in_array($data['show_name_mode'] ?? '', ['disabled', 'optional', 'required'], true) ? $data['show_name_mode'] : 'required',
+        'show_contact_mode' => in_array($data['show_contact_mode'] ?? '', ['disabled', 'optional', 'required'], true) ? $data['show_contact_mode'] : 'required',
+        'logo_url' => cplg_sanitize_http_url($data['logo_url'] ?? ''),
+        'favicon_url' => cplg_sanitize_http_url($data['favicon_url'] ?? ''),
         'show_footer_text' => isset($data['show_footer_text']) ? 'true' : 'false',
-        'footer_text' => escape_string($data['footer_text']),
+        'footer_text' => trim((string)($data['footer_text'] ?? '')),
         'pretty_link_enabled' => isset($data['pretty_link_enabled']) ? 'true' : 'false',
         'show_instruction' => isset($data['show_instruction']) ? 'true' : 'false',
-        'instruction_text' => escape_string($data['instruction_text']),
+        'instruction_text' => trim((string)($data['instruction_text'] ?? '')),
         'is_default' => isset($data['is_default']) ? (int)$data['is_default'] : 0,
         
-        'amount_mode' => in_array($data['amount_mode'], ['custom', 'fixed']) ? $data['amount_mode'] : 'custom',
+        'amount_mode' => in_array($data['amount_mode'] ?? '', ['custom', 'fixed'], true) ? $data['amount_mode'] : 'custom',
         'fixed_amount' => (float)($data['fixed_amount'] ?? 0.0),
         'min_amount' => (float)($data['min_amount'] ?? 0.0),
         'max_amount' => (float)($data['max_amount'] ?? 0.0),
-        'suggested_amounts' => escape_string($data['suggested_amounts'] ?? ''),
+        'suggested_amounts' => trim((string)($data['suggested_amounts'] ?? '')),
         'custom_fields' => $custom_fields_json,
-        'redirect_url' => filter_var($data['redirect_url'] ?? '', FILTER_SANITIZE_URL),
+        'redirect_url' => cplg_sanitize_http_url($data['redirect_url'] ?? ''),
         
         // --- Add new fields to array ---
         'allow_quantity' => isset($data['allow_quantity']) ? 'true' : 'false',
@@ -496,7 +604,7 @@ function cplg_update_htaccess() {
 
     if (file_exists($htaccess_path)) {
         if (is_writable($htaccess_path)) {
-            $backup_path = __DIR__ . '/../../../../.htaccess.cplg-backup';
+            $backup_path = cplg_get_backup_dir() . 'htaccess.cplg-backup';
             if (!@copy($htaccess_path, $backup_path)) {
                 $htaccess_message = ' Could not create .htaccess backup.';
             }
@@ -512,7 +620,10 @@ function cplg_update_htaccess() {
                 $new_rules = [$marker_start, "RewriteEngine On"];
 
                 foreach ($active_links as $link) {
-                    $slug = trim($link['link_slug'], '/');
+                    $slug = cplg_normalize_slug($link['link_slug']);
+                    if ($slug === '' || !preg_match('/^[a-z0-9_-]+(\/[a-z0-9_-]+)*$/', $slug)) {
+                        continue;
+                    }
                     
                     // Rule for success: /slug/success/pp_id
                     $new_rules[] = "RewriteRule ^{$slug}/success/([a-zA-Z0-9_]+)/?$ {$plugin_path_base}/success.php?slug={$slug}&pp_id=$1 [L,QSA]";
@@ -620,7 +731,8 @@ function cplg_get_link_reports($start_date = '', $end_date = '') {
 
 if (isset($_POST['customizable-payment-link-generator-action'])) {
     header('Content-Type: application/json');
-    $action = $_POST['customizable-payment-link-generator-action'];
+    cplg_require_admin_request();
+    $action = (string)$_POST['customizable-payment-link-generator-action'];
 
     if ($action === 'save_link') {
         $link_id = isset($_POST['link_id']) ? (int)$_POST['link_id'] : null;
@@ -689,10 +801,11 @@ if (isset($_POST['customizable-payment-link-generator-action'])) {
 
     // --- NEW: Install update (with backup) ---
     if ($action === 'install_update') {
-        $download_url = $_POST['download_url'] ?? null;
+        $download_url = trim((string)($_POST['download_url'] ?? ''));
 
-        if (empty($download_url) || !filter_var($download_url, FILTER_VALIDATE_URL)) {
-            echo json_encode(['status' => false, 'message' => 'Invalid download URL.']);
+        if (!cplg_is_allowed_update_url($download_url)) {
+            http_response_code(400);
+            echo json_encode(['status' => false, 'message' => 'Download URL is not permitted. Only trusted HTTPS update hosts are allowed.']);
             exit();
         }
 
@@ -703,7 +816,7 @@ if (isset($_POST['customizable-payment-link-generator-action'])) {
             exit();
         }
 
-        // 2. Download and install update
+        // 2. Download, validate, and install update safely
         $install_result = cplg_install_update_from_zip($download_url);
 
         if ($install_result === true) {
@@ -711,9 +824,12 @@ if (isset($_POST['customizable-payment-link-generator-action'])) {
             @unlink($backup_path);
             echo json_encode(['status' => true, 'message' => 'Update installed successfully.']);
         } else {
-            // 4. Failure: Restore from backup
-            cplg_restore_from_backup($backup_path);
-            echo json_encode(['status' => false, 'message' => 'Update failed: ' . $install_result . ' Restored from backup.']);
+            // 4. Failure: Restore from backup only if live directory was touched
+            if (is_file($backup_path) && (!file_exists(cplg_get_plugin_dir() . '/functions.php'))) {
+                cplg_restore_from_backup($backup_path);
+            }
+            @unlink($backup_path);
+            echo json_encode(['status' => false, 'message' => 'Update failed: ' . $install_result]);
         }
         exit();
     }
@@ -1050,11 +1166,189 @@ function cplg_get_plugin_dir() {
  */
 function cplg_get_backup_dir() {
     // Go up 3 levels from /pp-content/plugins/modules/customizable-payment-link-generator/
-    $backup_dir = dirname(__DIR__, 3) . '/backups/cplg/';
+    $backup_root = dirname(__DIR__, 3) . '/backups/';
+    $backup_dir = $backup_root . 'cplg/';
     if (!is_dir($backup_dir)) {
-        @mkdir($backup_dir, 0755, true);
+        @mkdir($backup_dir, 0700, true);
+    }
+    foreach ([$backup_root, $backup_dir] as $dir) {
+        $htaccess = $dir . '.htaccess';
+        if (!file_exists($htaccess)) {
+            @file_put_contents($htaccess, "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n    Order allow,deny\n    Deny from all\n</IfModule>\nOptions -Indexes\n");
+        }
+        $index = $dir . 'index.html';
+        if (!file_exists($index)) {
+            @file_put_contents($index, '');
+        }
     }
     return $backup_dir;
+}
+
+/**
+ * Safely extract a ZIP archive into $dest_dir while blocking ZipSlip, absolute paths,
+ * symlinks, special files, and excessive entry count/size.
+ */
+function cplg_safe_extract_zip($zip_path, $dest_dir, $max_files = 1000, $max_total_bytes = 52428800) {
+    if (!class_exists('ZipArchive')) {
+        return 'ZipArchive class is not available.';
+    }
+
+    $zip = new ZipArchive();
+    if ($zip->open($zip_path) !== true) {
+        return 'Failed to open ZIP archive.';
+    }
+
+    if ($zip->numFiles > $max_files) {
+        $zip->close();
+        return 'ZIP archive contains too many entries.';
+    }
+
+    if (!is_dir($dest_dir) && !@mkdir($dest_dir, 0755, true)) {
+        $zip->close();
+        return 'Failed to create extraction directory.';
+    }
+
+    $dest_real = realpath($dest_dir);
+    if ($dest_real === false) {
+        $zip->close();
+        return 'Invalid extraction directory.';
+    }
+    $dest_prefix = rtrim($dest_real, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+    $total_bytes = 0;
+    $entries = [];
+
+    // First pass: validate EVERY entry before writing a single byte.
+    for ($i = 0; $i < $zip->numFiles; $i++) {
+        $stat = $zip->statIndex($i);
+        if (!$stat) {
+            $zip->close();
+            return 'Corrupt ZIP entry metadata.';
+        }
+
+        $name = str_replace('\\', '/', (string)$stat['name']);
+        if ($name === '' || strpos($name, "\0") !== false) {
+            $zip->close();
+            return 'Invalid ZIP entry name.';
+        }
+        if ($name[0] === '/' || preg_match('/^[a-zA-Z]:/', $name)) {
+            $zip->close();
+            return 'Absolute path detected in ZIP archive.';
+        }
+
+        $is_dir = substr($name, -1) === '/';
+        $parts = explode('/', trim($name, '/'));
+        foreach ($parts as $part) {
+            if ($part === '..' || $part === '') {
+                if ($part === '..') {
+                    $zip->close();
+                    return 'Path traversal detected in ZIP archive.';
+                }
+            }
+        }
+
+        // Reject Unix symlinks and special device/FIFO entries
+        $external_attr = 0;
+        $opsys = 0;
+        if ($zip->getExternalAttributesIndex($i, $opsys, $external_attr) && $opsys === ZipArchive::OPSYS_UNIX) {
+            $mode = ($external_attr >> 16) & 0170000;
+            if ($mode === 0120000 || $mode === 0060000 || $mode === 0020000 || $mode === 0010000 || $mode === 0140000) {
+                $zip->close();
+                return 'Unsupported symlink or special file detected in ZIP archive.';
+            }
+        }
+
+        $entry_size = (int)($stat['size'] ?? 0);
+        if ($entry_size < 0 || ($total_bytes + $entry_size) > $max_total_bytes) {
+            $zip->close();
+            return 'ZIP archive exceeds maximum allowed uncompressed size.';
+        }
+        $total_bytes += $entry_size;
+        $entries[] = ['index' => $i, 'name' => ltrim(implode('/', array_filter($parts, fn($p) => $p !== '' && $p !== '.')), '/'), 'is_dir' => $is_dir];
+    }
+
+    // Second pass: stream validated entries directly under $dest_real.
+    foreach ($entries as $entry) {
+        if ($entry['name'] === '') {
+            continue;
+        }
+        $target = $dest_prefix . str_replace('/', DIRECTORY_SEPARATOR, $entry['name']);
+        if ($entry['is_dir']) {
+            if (!is_dir($target) && !@mkdir($target, 0755, true)) {
+                $zip->close();
+                return 'Failed to create directory from ZIP archive.';
+            }
+            continue;
+        }
+
+        $parent = dirname($target);
+        if (!is_dir($parent) && !@mkdir($parent, 0755, true)) {
+            $zip->close();
+            return 'Failed to create parent directory from ZIP archive.';
+        }
+        $parent_real = realpath($parent);
+        if ($parent_real === false || strpos(rtrim($parent_real, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR, $dest_prefix) !== 0) {
+            $zip->close();
+            return 'Extraction path escaped target directory.';
+        }
+
+        $stream = $zip->getStream($zip->getNameIndex($entry['index']));
+        if ($stream === false) {
+            $zip->close();
+            return 'Failed to read ZIP entry stream.';
+        }
+        $out = @fopen($target, 'wb');
+        if ($out === false) {
+            fclose($stream);
+            $zip->close();
+            return 'Failed to write extracted file.';
+        }
+        while (!feof($stream)) {
+            $chunk = fread($stream, 8192);
+            if ($chunk === false || fwrite($out, $chunk) === false) {
+                fclose($stream);
+                fclose($out);
+                $zip->close();
+                return 'Failed while extracting ZIP entry.';
+            }
+        }
+        fclose($stream);
+        fclose($out);
+    }
+
+    $zip->close();
+    return true;
+}
+
+/**
+ * Recursively copy a validated directory tree into destination.
+ */
+function cplg_copy_directory($src, $dst) {
+    if (!is_dir($src)) {
+        return false;
+    }
+    if (!is_dir($dst) && !@mkdir($dst, 0755, true)) {
+        return false;
+    }
+    foreach (scandir($src) as $item) {
+        if ($item === '.' || $item === '..') {
+            continue;
+        }
+        $from = $src . DIRECTORY_SEPARATOR . $item;
+        $to = $dst . DIRECTORY_SEPARATOR . $item;
+        if (is_link($from)) {
+            continue;
+        }
+        if (is_dir($from)) {
+            if (!cplg_copy_directory($from, $to)) {
+                return false;
+            }
+        } else {
+            if (!@copy($from, $to)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 /**
@@ -1111,97 +1405,125 @@ function cplg_create_backup() {
 }
 
 /**
- * Restore the plugin from a backup zip.
+ * Restore the plugin from a backup zip (validated path & ZipSlip safe).
  */
 function cplg_restore_from_backup($backup_path) {
-    if (!class_exists('ZipArchive') || !file_exists($backup_path)) {
+    if (!class_exists('ZipArchive') || !is_file($backup_path)) {
+        return false;
+    }
+
+    $backup_real = realpath($backup_path);
+    $backup_dir_real = realpath(cplg_get_backup_dir());
+    if ($backup_real === false || $backup_dir_real === false || strpos($backup_real, rtrim($backup_dir_real, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR) !== 0) {
         return false;
     }
 
     $plugin_dir = cplg_get_plugin_dir();
-    
-    // 1. Clear the current plugin directory
-    cplg_delete_directory($plugin_dir);
-    @mkdir($plugin_dir, 0755, true); // Recreate the empty dir
-
-    // 2. Extract backup
-    $zip = new ZipArchive();
-    if ($zip->open($backup_path) === TRUE) {
-        $zip->extractTo($plugin_dir);
-        $zip->close();
-        return true;
+    $staging_dir = cplg_get_backup_dir() . 'cplg-restore-' . bin2hex(random_bytes(4)) . '/';
+    $extract_result = cplg_safe_extract_zip($backup_real, $staging_dir);
+    if ($extract_result !== true) {
+        cplg_delete_directory($staging_dir);
+        return false;
     }
-    return false;
+
+    cplg_delete_directory($plugin_dir);
+    @mkdir($plugin_dir, 0755, true);
+    $ok = cplg_copy_directory($staging_dir, $plugin_dir);
+    cplg_delete_directory($staging_dir);
+    return $ok;
 }
 
 /**
- * Download and install the update from a zip URL.
+ * Download, validate, and install the update from an allowlisted HTTPS zip URL.
  */
 function cplg_install_update_from_zip($download_url) {
     if (!class_exists('ZipArchive')) {
         return "ZipArchive class is not available.";
     }
 
-    $plugin_dir = cplg_get_plugin_dir();
-    $temp_zip = cplg_get_backup_dir() . 'cplg-update.zip';
-
-    // 1. Download the zip file
-    $ch = curl_init();
-    curl_setopt($ch, CURLOPT_URL, $download_url);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-    curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-    curl_setopt($ch, CURLOPT_USERAGENT, 'PipraPay Plugin Update Checker');
-    $zip_data = curl_exec($ch);
-    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($http_code != 200 || $zip_data === false) {
-        return "Failed to download update file (HTTP code: {$http_code}).";
+    if (!cplg_is_allowed_update_url($download_url)) {
+        return "Download URL is not from a trusted HTTPS update host.";
     }
 
-    if (file_put_contents($temp_zip, $zip_data) === false) {
+    $plugin_dir = cplg_get_plugin_dir();
+    $backup_dir = cplg_get_backup_dir();
+    $token = bin2hex(random_bytes(6));
+    $temp_zip = $backup_dir . 'cplg-update-' . $token . '.zip';
+    $temp_extract_dir = $backup_dir . 'cplg-extract-' . $token . '/';
+    $max_download_bytes = 25 * 1024 * 1024;
+
+    // 1. Download the zip file strictly over verified HTTPS with redirect & size guards
+    $ch = curl_init();
+    $curl_opts = [
+        CURLOPT_URL => $download_url,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS => 5,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_CONNECTTIMEOUT => 15,
+        CURLOPT_TIMEOUT => 60,
+        CURLOPT_USERAGENT => 'PipraPay Plugin Update Checker',
+        CURLOPT_NOPROGRESS => false,
+        CURLOPT_PROGRESSFUNCTION => function($resource, $download_size, $downloaded) use ($max_download_bytes) {
+            return ($download_size > $max_download_bytes || $downloaded > $max_download_bytes) ? 1 : 0;
+        },
+    ];
+    if (defined('CURLPROTO_HTTPS')) {
+        $curl_opts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTPS;
+        $curl_opts[CURLOPT_REDIR_PROTOCOLS] = CURLPROTO_HTTPS;
+    }
+    curl_setopt_array($ch, $curl_opts);
+    $zip_data = curl_exec($ch);
+    $http_code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $effective_url = (string)curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
+    $curl_error = curl_error($ch);
+    curl_close($ch);
+
+    if ($zip_data === false || $http_code !== 200) {
+        return "Failed to download update file (HTTP code: {$http_code}" . ($curl_error ? ", {$curl_error}" : "") . ").";
+    }
+    if (!cplg_is_allowed_update_url($effective_url)) {
+        return "Update redirect target is not a trusted HTTPS host.";
+    }
+    if (strlen($zip_data) === 0 || strlen($zip_data) > $max_download_bytes) {
+        return "Downloaded update file size is invalid.";
+    }
+
+    if (@file_put_contents($temp_zip, $zip_data) === false) {
         return "Failed to save temporary update file.";
     }
 
-    // 2. Clear the plugin directory (except for the backup zip itself if it's in a subfolder)
-    // Backup to a *different* directory, so this is safe.
+    // 2. Extract to staging dir and validate contents BEFORE touching live plugin dir
+    $extract_result = cplg_safe_extract_zip($temp_zip, $temp_extract_dir);
+    @unlink($temp_zip);
+    if ($extract_result !== true) {
+        cplg_delete_directory($temp_extract_dir);
+        return $extract_result;
+    }
+
+    $source_dir = $temp_extract_dir;
+    $root_items = array_values(array_filter(scandir($temp_extract_dir) ?: [], fn($i) => $i !== '.' && $i !== '..'));
+    if (count($root_items) === 1 && is_dir($temp_extract_dir . $root_items[0])) {
+        $source_dir = $temp_extract_dir . $root_items[0];
+    }
+
+    if (!is_file($source_dir . '/functions.php') || !is_file($source_dir . '/meta.json')) {
+        cplg_delete_directory($temp_extract_dir);
+        return "Update archive does not appear to be a valid plugin package (missing functions.php or meta.json).";
+    }
+
+    // 3. Replace live plugin files only after staging passed validation
     cplg_delete_directory($plugin_dir);
     @mkdir($plugin_dir, 0755, true);
+    $copied = cplg_copy_directory($source_dir, $plugin_dir);
+    cplg_delete_directory($temp_extract_dir);
 
-    // 3. Extract the new version
-    $zip = new ZipArchive();
-    if ($zip->open($temp_zip) === TRUE) {
-        // Check if the zip has a root folder (e.g., "my-plugin-v1.2/")
-        $root_dir = $zip->getNameIndex(0);
-        
-        if (substr_count($root_dir, '/') == 1 && substr($root_dir, -1) == '/') {
-            // Contains a root folder, extract to a temp location and move files
-            $temp_extract_dir = cplg_get_backup_dir() . 'cplg-extract/';
-            cplg_delete_directory($temp_extract_dir); // Clear old
-            
-            $zip->extractTo($temp_extract_dir);
-            $zip->close();
-            
-            // Move files from /.../cplg-extract/plugin-root-folder/ to /.../plugin_dir/
-            $files = scandir($temp_extract_dir . $root_dir);
-            foreach ($files as $file) {
-                if ($file == '.' || $file == '..') continue;
-                @rename($temp_extract_dir . $root_dir . $file, $plugin_dir . '/' . $file);
-            }
-            cplg_delete_directory($temp_extract_dir);
-            
-        } else {
-            // No root folder, extract directly
-            $zip->extractTo($plugin_dir);
-            $zip->close();
-        }
-        
-        @unlink($temp_zip); // Delete the temp update zip
-        return true;
-    } else {
-        @unlink($temp_zip);
-        return "Failed to open the downloaded zip file.";
+    if (!$copied) {
+        return "Failed to copy validated update files into plugin directory.";
     }
+
+    return true;
 }
 
 
@@ -1215,6 +1537,9 @@ function cplg_check_for_github_updates() {
     curl_setopt_array($ch, [
         CURLOPT_URL => $api_url,
         CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_TIMEOUT => 15,
         CURLOPT_USERAGENT => 'PipraPay Plugin Update Checker'
     ]);
     $response = curl_exec($ch);
@@ -1241,23 +1566,11 @@ function cplg_check_for_github_updates() {
                  $download_url = $release_data['zipball_url'];
             }
 
-            $html_changelog = $release_data['body'];
-            
-            // Convert ### headers to <h5>
-            $html_changelog = preg_replace('/^### (.*)$/m', '<h5>$1</h5>', $html_changelog);
-            
-            // Convert **bold** to <strong>
-            $html_changelog = preg_replace('/\*\*(.*?)\*\*/', '<strong>$1</strong>', $html_changelog);
-            
-            // Convert list items (e.g., '- item' or '* item') to <li>
-            $html_changelog = preg_replace('/^[-*]\s+(.*)$/m', '<li>$1</li>', $html_changelog);
-            
-            // Convert remaining newlines to <br>
-            $html_changelog = nl2br($html_changelog);
-            
-            // Clean up extra <br> tags that might appear inside the list items
-            $html_changelog = str_replace(['<li><br />', '<br />
-			</li>', '<h5><br />'], ['<li>', '</li>', '<h5>'], $html_changelog);
+            if (!cplg_is_allowed_update_url($download_url)) {
+                $download_url = '';
+            }
+
+            $html_changelog = cplg_format_safe_changelog($release_data['body'] ?? '');
 
             return [
                 'new_version' => $latest_version,
@@ -1288,6 +1601,8 @@ function cplg_check_for_refat_server_updates() {
     curl_setopt($ch, CURLOPT_POST, 1);
     curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($payload));
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
     curl_setopt($ch, CURLOPT_TIMEOUT, 15);
     $result = curl_exec($ch);
     curl_close($ch);
@@ -1304,12 +1619,14 @@ function cplg_check_for_refat_server_updates() {
 
         // --- FIX: Access as an object property (->) instead of an array ([]) ---
         if (isset($data->sections) && isset($data->sections->changelog)) {
-            $changelog = $data->sections->changelog;
+            $changelog = cplg_format_safe_changelog(strip_tags((string)$data->sections->changelog));
         }
 
+        $download_url = isset($data->package) && cplg_is_allowed_update_url($data->package) ? (string)$data->package : '';
+
         return [
-            'new_version' => $data->new_version,
-            'download_url' => $data->package,
+            'new_version' => (string)($data->new_version ?? ''),
+            'download_url' => $download_url,
             'changelog' => $changelog
         ];
     }

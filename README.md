@@ -2,7 +2,7 @@
 
 **Plugin Name:** Customizable Payment Link Generator  
 **Description:** A PipraPay module to generate multiple, highly customizable payment links for fixed prices, custom amounts, or simple products.  
-**Version:** 3.1.1  
+**Version:** 3.1.2  
 **Author:** [Refat Rahman](https://github.com/refatbd)  
 **License:** [GPL-2.0+](https://www.gnu.org/licenses/gpl-2.0.html)  
 **Requires at least PipraPay version:** 1.0.0  
@@ -76,6 +76,13 @@
 ---
 
 ## 📜 Changelog
+
+### [3.1.2] - 2026-12-26
+-   **Security:** Enforced strict admin session authentication (`$global_user_login === true`), `POST`-only method checks, and same-origin CSRF validation on all admin AJAX actions (closes unauthenticated `install_update` and link management vector).
+-   **Security:** Hardened plugin updater and backup restore with an HTTPS trusted-host allowlist, strict TLS verification, redirect target re-validation, `25 MB` download limit, ZipSlip/symlink/archive-bomb protection, and atomic staging before touching live files.
+-   **Security:** Protected backup directories with automatic deny-all `.htaccess` and `index.html`, and moved `.htaccess` backups out of the web root.
+-   **Security:** Hardened `redirect_url`, `logo_url`, and `favicon_url` validation (`http`/`https` only), slug normalization, `pp_id` validation, changelog HTML escaping, and admin UI XSS escaping.
+-   **Fix:** Removed redundant `escape_string()` before prepared-statement bindings to prevent double-escaping.
 
 ### [3.1.1]
 -   **Feature:** Updated Standard Fields (Name, Contact) to support "Required", "Optional", and "Disabled" modes instead of just on/off.
