@@ -213,7 +213,7 @@ if ($action === 'create' || $action === 'edit') {
                                 if ($link['pretty_link_enabled'] === 'true' && !empty($link['link_slug'])) {
                                     $payment_link = pp_get_site_url() . '/' . trim($link['link_slug'], '/');
                                 } else {
-                                    $payment_link = pp_get_site_url() . '/pp-content/plugins/modules/customizable-payment-link-generator/link.php?slug=' . $link['link_slug'];
+                                    $payment_link = pp_get_site_url() . '/pp-content/plugins/modules/customizable-payment-link-generator/link.php?slug=' . rawurlencode((string)$link['link_slug']);
                                 }
                         ?>
                             <tr>
@@ -225,7 +225,7 @@ if ($action === 'create' || $action === 'edit') {
                                 </td>
                                 <td>
                                     <div style="min-width: 220px;">
-                                        <input type="text" readonly class="form-control form-control-sm" id="paymentLinkUrl-<?php echo $link['id']; ?>" value="<?php echo $payment_link; ?>" style="background: #f8f9fa;">
+                                        <input type="text" readonly class="form-control form-control-sm" id="paymentLinkUrl-<?php echo (int)$link['id']; ?>" value="<?php echo htmlspecialchars($payment_link, ENT_QUOTES, 'UTF-8'); ?>" style="background: #f8f9fa;">
                                         <button class="btn btn-soft-primary btn-sm copyLinkBtn mt-1" data-target-id="paymentLinkUrl-<?php echo $link['id']; ?>" type="button">Copy</button>
                                     </div>
                                 </td>
@@ -286,10 +286,10 @@ if ($action === 'create' || $action === 'edit') {
                 <div class="card-body">
                     <p class="developer-name" style="margin-bottom: 5px; font-size: 16px;"><strong>Refat Rahman</strong></p>
                     <div class="developer-links">
-                        <a href="https://www.facebook.com/rjrefat" target="_blank" style="margin-right: 10px; text-decoration: none;">
+                        <a href="https://www.facebook.com/rjrefat" target="_blank" rel="noopener noreferrer" style="margin-right: 10px; text-decoration: none;">
                             <i class="fab fa-facebook-square" style="font-size: 24px;"></i> Facebook
                         </a>
-                        <a href="https://github.com/refatbd/" target="_blank" style="text-decoration: none;">
+                        <a href="https://github.com/refatbd/" target="_blank" rel="noopener noreferrer" style="text-decoration: none;">
                             <i class="fab fa-github-square" style="font-size: 24px;"></i> Github
                         </a>
                     </div>
@@ -526,7 +526,7 @@ elseif ($action === 'transactions'):
                                     <td><span class="badge <?php echo $status_class; ?>"><?php echo ucfirst(htmlspecialchars($trx['transaction_status'])); ?></span></td>
                                     <td><?php echo date("d M Y, h:i A", strtotime($trx['created_at'])); ?></td>
                                     <td>
-                                        <a href="<?php echo $base_page_url; ?>&cplg_action=view_transaction&trx_id=<?php echo $trx['pp_id']; ?>" class="btn btn-soft-primary btn-sm">View Details</a>
+                                        <a href="<?php echo htmlspecialchars($base_page_url . '&cplg_action=view_transaction&trx_id=' . rawurlencode((string)$trx['pp_id']), ENT_QUOTES, 'UTF-8'); ?>" class="btn btn-soft-primary btn-sm">View Details</a>
                                     </td>
                                 </tr>
                             <?php 
@@ -703,7 +703,9 @@ elseif ($action === 'create' || ($action === 'edit' && $edit_link)):
                                 $selected_currency = $edit_link['link_currency'];
                                 foreach ($currencies as $code => $name) {
                                     $selected = ($code === $selected_currency) ? 'selected' : '';
-                                    echo "<option value='{$code}' {$selected}>{$name} - {$code}</option>";
+                                    $c_esc = htmlspecialchars((string)$code, ENT_QUOTES, 'UTF-8');
+                                    $n_esc = htmlspecialchars((string)$name, ENT_QUOTES, 'UTF-8');
+                                    echo "<option value='{$c_esc}' {$selected}>{$n_esc} - {$c_esc}</option>";
                                 }
                                 ?>
                             </select>
@@ -928,11 +930,13 @@ elseif ($action === 'create' || ($action === 'edit' && $edit_link)):
 <script>
 $(document).ready(function() {
     
-    const basePageUrl = '<?php echo $base_page_url; ?>';
+    const basePageUrl = <?php echo json_encode($base_page_url, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
 
     function showResponse(message, isSuccess) {
         const alertClass = isSuccess ? 'alert-success' : 'alert-danger';
-        $('#ajaxResponse').html(`<div class="alert ${alertClass} alert-dismissible fade show" role="alert">${message}<button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button></div>`);
+        const wrapper = $('<div>').addClass(`alert ${alertClass} alert-dismissible fade show`).attr('role', 'alert').text(String(message || ''));
+        wrapper.append($('<button>').attr({ type: 'button', class: 'btn-close', 'data-bs-dismiss': 'alert', 'aria-label': 'Close' }));
+        $('#ajaxResponse').empty().append(wrapper);
         window.scrollTo(0, 0);
     }
 
@@ -1022,7 +1026,7 @@ $(document).ready(function() {
     $('#use_system_currency').on('change', function() {
         const currencyDropdown = $('#link_currency');
         if ($(this).is(':checked')) {
-            currencyDropdown.val('<?php echo $system_currency; ?>').prop('disabled', true);
+            currencyDropdown.val(<?php echo json_encode((string)$system_currency, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>).prop('disabled', true);
         } else {
             currencyDropdown.prop('disabled', false);
         }
@@ -1051,11 +1055,11 @@ $(document).ready(function() {
                     } else {
                         // GitHub Card
                         if (response.github.update_available) {
-                            html += createUpdateCard('GitHub', response.github.data);
+                            html += createUpdateCard('GitHub', 'github', response.github.data);
                         }
                         // Refat's Server Card
                         if (response.refat.update_available) {
-                            html += createUpdateCard("Refat's Server", response.refat.data);
+                            html += createUpdateCard("Refat's Server", 'refat', response.refat.data);
                         }
                     }
                 } else {
@@ -1072,12 +1076,12 @@ $(document).ready(function() {
         });
     });
     
-    // --- NEW: Helper to build update card (XSS-safe) ---
-    function createUpdateCard(sourceName, update) {
+    // --- Helper to build update card (XSS-safe) ---
+    function createUpdateCard(sourceName, sourceKey, update) {
         if (!update || !update.new_version) return '';
         
-        // Server already escapes raw HTML and permits only basic formatting tags.
         let safeSource = escapeHTML(sourceName);
+        let safeSourceKey = escapeHTML(sourceKey);
         let safeVersion = escapeHTML(update.new_version);
         let safeUrl = escapeHTML(update.download_url || '');
         let changelog = update.changelog || "<p>No changelog provided.</p>";
@@ -1092,7 +1096,7 @@ $(document).ready(function() {
                     <strong>Changelog:</strong>
                     <div class="changelog mb-3">${changelog}</div>
                     ${safeUrl ? `<button class="btn btn-success install-update-btn" 
-                            data-url="${safeUrl}" 
+                            data-source-key="${safeSourceKey}"
                             data-source="${safeSource}">
                         <i class="fas fa-download"></i> Install Now
                     </button>` : '<span class="text-danger small">Update URL rejected by security allowlist.</span>'}
@@ -1101,10 +1105,10 @@ $(document).ready(function() {
             </div>`;
     }
 
-    // --- NEW: Handle Install Button Click ---
+    // --- Handle Install Button Click ---
     $(document).on('click', '.install-update-btn', function() {
         const button = $(this);
-        const downloadUrl = button.data('url');
+        const sourceKey = button.data('source-key');
         const sourceName = button.data('source');
         const statusContainer = button.siblings('.install-status');
 
@@ -1121,7 +1125,7 @@ $(document).ready(function() {
             type: 'POST',
             data: {
                 'customizable-payment-link-generator-action': 'install_update',
-                'download_url': downloadUrl
+                'source': sourceKey
             },
             dataType: 'json',
             beforeSend: function() {
@@ -1205,7 +1209,7 @@ $(document).ready(function() {
         const enabledClass = field.enabled ? 'bg-soft-success text-success' : 'bg-soft-secondary text-secondary';
 
         const fieldHtml = `
-            <div class="custom-field-card" data-type="${field.type}">
+            <div class="custom-field-card" data-type="${escapeHTML(field.type)}">
                 <div class="custom-field-header">
                     <div>
                         <i class="fas fa-grip-vertical me-2" style="cursor: move; color: #ced4da;"></i>

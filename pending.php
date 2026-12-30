@@ -1,16 +1,32 @@
 <?php
+define('pp_allowed_access', true);
+define('pp_skip_model_dispatch', true);
+
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: SAMEORIGIN');
+header('Cache-Control: no-store, no-cache, must-revalidate');
+
 // Load PipraPay environment
-if (file_exists(__DIR__."/../../../../pp-config.php")) {
-    if (file_exists(__DIR__.'/../../../../pp-include/pp-controller.php')) {
-        include_once(__DIR__."/../../../../pp-include/pp-controller.php");
+$pp_root = dirname(__DIR__, 4);
+if (file_exists($pp_root . "/pp-config.php")) {
+    if (file_exists($pp_root . '/maintenance.lock')) {
+        die('System is under maintenance. Please try again later.');
     }
+    require_once $pp_root . "/pp-config.php";
+    if (file_exists($pp_root . '/pp-include/pp-controller.php')) {
+        include_once $pp_root . "/pp-include/pp-controller.php";
+    }
+} else {
+    exit('Configuration file not found.');
 }
 // Include the plugin's functions file
 require_once __DIR__ . '/functions.php';
 
 // Get transaction details
 $raw_pp_id = $_GET['pp_id'] ?? null;
-$pp_id = (is_string($raw_pp_id) && preg_match('/^[a-zA-Z0-9_-]+$/', $raw_pp_id)) ? $raw_pp_id : null;
+$raw_token = $_GET['t'] ?? '';
+$pp_id = (is_string($raw_pp_id) && preg_match('/^[a-zA-Z0-9_-]{1,64}$/', $raw_pp_id)) ? $raw_pp_id : null;
+$token_valid = ($pp_id !== null) && cplg_verify_view_token($pp_id, $raw_token);
 $transaction_details = null;
 $settings = null;
 $link_id = null;
@@ -24,16 +40,18 @@ if ($pp_id) {
         if (!is_array($metadata)) $metadata = [];
         $link_id = $metadata['cplg_link_id'] ?? null;
 
-        $transaction_details = [
-            'amount' => htmlspecialchars($t['transaction_amount']),
-            'currency' => htmlspecialchars($t['transaction_currency']),
-            'customer_name' => htmlspecialchars($t['c_name']),
-            'payment_method' => htmlspecialchars(!empty($t['payment_method']) && $t['payment_method'] !== '--' ? $t['payment_method'] : ($metadata['payment_method'] ?? 'N/A')),
-            'sender_number' => htmlspecialchars(!empty($t['payment_sender_number']) && $t['payment_sender_number'] !== '--' ? $t['payment_sender_number'] : ($metadata['sender_number'] ?? $metadata['phone'] ?? 'N/A')),
-            'date' => htmlspecialchars($t['created_at'] ? date("d M Y, h:i A", strtotime($t['created_at'])) : 'N/A'),
-            'payment_id' => htmlspecialchars($t['pp_id'] ?? 'N/A'),
-            'gateway_trx_id' => htmlspecialchars($t['payment_verify_id'] ?? 'N/A')
-        ];
+        if ($token_valid) {
+            $transaction_details = [
+                'amount' => htmlspecialchars((string)$t['transaction_amount'], ENT_QUOTES, 'UTF-8'),
+                'currency' => htmlspecialchars((string)$t['transaction_currency'], ENT_QUOTES, 'UTF-8'),
+                'customer_name' => htmlspecialchars((string)$t['c_name'], ENT_QUOTES, 'UTF-8'),
+                'payment_method' => htmlspecialchars((string)(!empty($t['payment_method']) && $t['payment_method'] !== '--' ? $t['payment_method'] : ($metadata['payment_method'] ?? 'N/A')), ENT_QUOTES, 'UTF-8'),
+                'sender_number' => htmlspecialchars((string)(!empty($t['payment_sender_number']) && $t['payment_sender_number'] !== '--' ? $t['payment_sender_number'] : ($metadata['sender_number'] ?? $metadata['phone'] ?? 'N/A')), ENT_QUOTES, 'UTF-8'),
+                'date' => htmlspecialchars(!empty($t['created_at']) ? date("d M Y, h:i A", strtotime($t['created_at'])) : 'N/A', ENT_QUOTES, 'UTF-8'),
+                'payment_id' => htmlspecialchars((string)($t['pp_id'] ?? 'N/A'), ENT_QUOTES, 'UTF-8'),
+                'gateway_trx_id' => htmlspecialchars((string)($t['payment_verify_id'] ?? 'N/A'), ENT_QUOTES, 'UTF-8')
+            ];
+        }
     }
 }
 

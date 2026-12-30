@@ -1,9 +1,23 @@
 <?php
+define('pp_allowed_access', true);
+define('pp_skip_model_dispatch', true);
+
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: SAMEORIGIN');
+header('Cache-Control: no-store, no-cache, must-revalidate');
+
 // Load PipraPay environment
-if (file_exists(__DIR__."/../../../../pp-config.php")) {
-    if (file_exists(__DIR__.'/../../../../pp-include/pp-controller.php')) {
-        include_once(__DIR__."/../../../../pp-include/pp-controller.php");
+$pp_root = dirname(__DIR__, 4);
+if (file_exists($pp_root . "/pp-config.php")) {
+    if (file_exists($pp_root . '/maintenance.lock')) {
+        die('System is under maintenance. Please try again later.');
     }
+    require_once $pp_root . "/pp-config.php";
+    if (file_exists($pp_root . '/pp-include/pp-controller.php')) {
+        include_once $pp_root . "/pp-include/pp-controller.php";
+    }
+} else {
+    exit('Configuration file not found.');
 }
 // Include the plugin's functions file
 require_once __DIR__ . '/functions.php';
@@ -11,7 +25,7 @@ require_once __DIR__ . '/functions.php';
 
 $settings = null;
 $raw_pp_id = $_GET['pp_id'] ?? null;
-$pp_id = (is_string($raw_pp_id) && preg_match('/^[a-zA-Z0-9_-]+$/', $raw_pp_id)) ? $raw_pp_id : null;
+$pp_id = (is_string($raw_pp_id) && preg_match('/^[a-zA-Z0-9_-]{1,64}$/', $raw_pp_id)) ? $raw_pp_id : null;
 $link_id = null;
 
 if ($pp_id) {

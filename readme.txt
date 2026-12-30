@@ -4,7 +4,7 @@ Donate link: https://refat.ovh/donate
 Tags: payment link, customizable payment, custom amount, fixed amount, multiple links, form builder
 Requires at least: 1.0.0
 Tested up to: 1.0.3
-Stable tag: 3.1.2
+Stable tag: 3.1.3
 License: GPL-2.0+
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -44,6 +44,9 @@ The link automatically disables when an item is sold out.
 4.  Go to **Admin Dashboard → Module → Customizable Payment Link Generator**.
 5.  Follow the on-screen instructions to configure your settings.
 == Changelog ==
+
+= 3.1.3 =
+* **Security:** Enforced CSRF, 2FA, and parameterized queries across admin/link handlers with `pp_skip_model_dispatch` isolation, sanitized redirects/URLs and output escaping across `link.php`, `success.php`, `cancel.php`, `pending.php`, and `views/admin-ui.php`, and hardened ZipSlip & TLS verification in updater.
 
 = 3.1.2 =
 * **Security:** Enforced strict admin session authentication (`$global_user_login === true`), `POST`-only method checks, and same-origin CSRF validation on all admin AJAX actions (blocks unauthenticated `install_update` and link management requests).

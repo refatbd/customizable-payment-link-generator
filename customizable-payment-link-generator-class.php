@@ -6,7 +6,7 @@ if (!defined('pp_allowed_access')) {
 $plugin_meta = [
     'Plugin Name'       => 'Customizable Payment Link Generator',
     'Description'       => 'A PipraPay module to generate multiple customizable payment links where users can enter a custom amount.',
-    'Version'           => '3.1.2',
+    'Version'           => '3.1.3',
     'Author'            => 'Refat Rahman',
     'Author URI'        => 'https://github.com/refatbd',
     'License'           => 'GPL-2.0+',

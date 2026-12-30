@@ -7,7 +7,7 @@ global $cplg_db_checked;
 $cplg_db_checked = false;
 
 // --- Constants for Update Process ---
-define('CPLG_CURRENT_VERSION', '3.1.2');
+define('CPLG_CURRENT_VERSION', '3.1.3');
 define('CPLG_GITHUB_REPO', 'refatbd/customizable-payment-link-generator');
 define('CPLG_REFAT_SERVER_URL', 'https://wordpress.refat.ovh/api/update.php');
 define('CPLG_PLUGIN_SLUG', 'customizable-payment-link-generator');
@@ -17,10 +17,16 @@ define('CPLG_PLUGIN_SLUG', 'customizable-payment-link-generator');
  */
 function cplg_get_db() {
     global $conn, $db_host, $db_user, $db_pass, $db_name;
-    if (!isset($conn) || $conn->connect_error) {
-        $conn = new mysqli($db_host, $db_user, $db_pass, $db_name);
-        if ($conn->connect_error) {
-            die("Database connection failed: " . $conn->connect_error);
+    if (!($conn instanceof mysqli) || $conn->connect_error) {
+        if (function_exists('connectDatabase')) {
+            $conn = connectDatabase();
+        } else {
+            $conn = new mysqli($db_host, $db_user, $db_pass, $db_name);
+        }
+        if (!$conn || $conn->connect_error) {
+            error_log('CPLG DB connection failed.');
+            http_response_code(500);
+            die("Database connection failed.");
         }
     }
 
@@ -35,52 +41,114 @@ function cplg_get_db() {
 }
 
 /**
- * Checks if the database table exists and updates it if needed.
+ * Checks if the database table exists and safely migrates missing columns (never drops data).
  */
 function cplg_check_and_setup_database($conn) {
     global $db_prefix;
     $table_name_only = "{$db_prefix}cplg_links";
-    
-    $result = $conn->query("SHOW TABLES LIKE '{$table_name_only}'");
-    
+    $table_escaped = $conn->real_escape_string($table_name_only);
+
+    $result = $conn->query("SHOW TABLES LIKE '{$table_escaped}'");
+
     if ($result && $result->num_rows > 0) {
-        // Table exists, check for new columns and add them if missing
-        
-        // Check for 'amount_mode'
         $col_check_amount_mode = $conn->query("SHOW COLUMNS FROM `{$table_name_only}` LIKE 'amount_mode'");
-        if (!$col_check_amount_mode || $col_check_amount_mode->num_rows == 0) {
-            $conn->query("DROP TABLE `{$table_name_only}`");
-            cplg_setup_database($conn);
-            return;
+        if ($col_check_amount_mode && $col_check_amount_mode->num_rows === 0) {
+            $conn->query("ALTER TABLE `{$table_name_only}`
+                          ADD COLUMN `amount_mode` VARCHAR(10) NOT NULL DEFAULT 'custom',
+                          ADD COLUMN `fixed_amount` DECIMAL(20,2) DEFAULT 0.00,
+                          ADD COLUMN `min_amount` DECIMAL(20,2) DEFAULT 0.00,
+                          ADD COLUMN `max_amount` DECIMAL(20,2) DEFAULT 0.00,
+                          ADD COLUMN `suggested_amounts` VARCHAR(255) DEFAULT '',
+                          ADD COLUMN `custom_fields` TEXT,
+                          ADD COLUMN `redirect_url` VARCHAR(500) DEFAULT '';");
         }
 
         // --- Check for Quantity/Stock columns ---
         $col_check_quantity = $conn->query("SHOW COLUMNS FROM `{$table_name_only}` LIKE 'allow_quantity'");
-        if (!$col_check_quantity || $col_check_quantity->num_rows == 0) {
-            $conn->query("ALTER TABLE `{$table_name_only}` 
+        if ($col_check_quantity && $col_check_quantity->num_rows === 0) {
+            $conn->query("ALTER TABLE `{$table_name_only}`
                           ADD COLUMN `allow_quantity` VARCHAR(10) NOT NULL DEFAULT 'false' AFTER `redirect_url`,
                           ADD COLUMN `total_stock` INT(11) DEFAULT 0 AFTER `allow_quantity`,
                           ADD COLUMN `current_stock` INT(11) DEFAULT 0 AFTER `total_stock`;");
         }
 
-        // --- NEW: Check for Standard Field Mode columns ---
+        // --- Check for Standard Field Mode columns ---
         $col_check_name_mode = $conn->query("SHOW COLUMNS FROM `{$table_name_only}` LIKE 'show_name_mode'");
-        if (!$col_check_name_mode || $col_check_name_mode->num_rows == 0) {
-            // Add the new columns
-            $conn->query("ALTER TABLE `{$table_name_only}` 
+        if ($col_check_name_mode && $col_check_name_mode->num_rows === 0) {
+            $conn->query("ALTER TABLE `{$table_name_only}`
                           ADD COLUMN `show_name_mode` VARCHAR(10) NOT NULL DEFAULT 'required' AFTER `use_system_currency`,
                           ADD COLUMN `show_contact_mode` VARCHAR(10) NOT NULL DEFAULT 'required' AFTER `show_name_mode`;");
-            
-            // Try to migrate data from old columns if they exist
-            $conn->query("UPDATE `{$table_name_only}` SET `show_name_mode` = IF(`show_name` = 'true', 'required', 'disabled') WHERE `show_name` IS NOT NULL;");
-            $conn->query("UPDATE `{$table_name_only}` SET `show_contact_mode` = IF(`show_contact` = 'true', 'required', 'disabled') WHERE `show_contact` IS NOT NULL;");
+
+            $old_show_name = $conn->query("SHOW COLUMNS FROM `{$table_name_only}` LIKE 'show_name'");
+            if ($old_show_name && $old_show_name->num_rows > 0) {
+                $conn->query("UPDATE `{$table_name_only}` SET `show_name_mode` = IF(`show_name` = 'true', 'required', 'disabled') WHERE `show_name` IS NOT NULL;");
+            }
+            $old_show_contact = $conn->query("SHOW COLUMNS FROM `{$table_name_only}` LIKE 'show_contact'");
+            if ($old_show_contact && $old_show_contact->num_rows > 0) {
+                $conn->query("UPDATE `{$table_name_only}` SET `show_contact_mode` = IF(`show_contact` = 'true', 'required', 'disabled') WHERE `show_contact` IS NOT NULL;");
+            }
         }
-
-
     } else {
-        // Table doesn't exist, run the setup
         cplg_setup_database($conn);
     }
+}
+
+/**
+ * Generate an HMAC token binding a transaction pp_id for safe customer view links.
+ */
+function cplg_get_view_token($pp_id) {
+    $pp_id = (string)$pp_id;
+    $secret = function_exists('pp_get_server_secret') ? pp_get_server_secret() : (defined('PP_SECRET_KEY') ? (string)PP_SECRET_KEY : '');
+    if ($secret === '' || $pp_id === '') {
+        return '';
+    }
+    return hash_hmac('sha256', 'cplg_view|' . $pp_id, $secret);
+}
+
+/**
+ * Constant-time verification of customer view token.
+ */
+function cplg_verify_view_token($pp_id, $token) {
+    $expected = cplg_get_view_token($pp_id);
+    $token = is_string($token) ? trim($token) : '';
+    return ($expected !== '' && $token !== '' && hash_equals($expected, $token));
+}
+
+/**
+ * Check if a normalized slug collides with reserved PipraPay routes or directories.
+ */
+function cplg_is_reserved_slug($slug) {
+    $first = strtolower(explode('/', trim((string)$slug, '/'))[0] ?? '');
+    $reserved = [
+        'admin', 'api', 'payment', 'payment-link', 'invoice', 'install',
+        'pp-include', 'pp-content', 'pp-external', 'error', 'index',
+        'assets', 'uploads', 'backups', 'cgi-bin', 'well-known', '.well-known'
+    ];
+    return $first === '' || in_array($first, $reserved, true);
+}
+
+/**
+ * Generate a lightweight CSRF token for public payment link form POSTs.
+ */
+function cplg_get_public_csrf_token($slug) {
+    if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+        @session_start();
+    }
+    $key = 'cplg_csrf_' . md5((string)$slug);
+    if (empty($_SESSION[$key]) || !is_string($_SESSION[$key])) {
+        $_SESSION[$key] = bin2hex(random_bytes(16));
+    }
+    return $_SESSION[$key];
+}
+
+function cplg_verify_public_csrf_token($slug, $token) {
+    if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+        @session_start();
+    }
+    $key = 'cplg_csrf_' . md5((string)$slug);
+    $expected = isset($_SESSION[$key]) && is_string($_SESSION[$key]) ? $_SESSION[$key] : '';
+    $provided = is_string($token) ? $token : '';
+    return $expected !== '' && $provided !== '' && hash_equals($expected, $provided);
 }
 
 /**
@@ -317,7 +385,7 @@ function cplg_normalize_slug($raw_slug) {
  * Verify the current request comes from an authenticated PipraPay admin and same-origin (when headers present).
  */
 function cplg_require_admin_request() {
-    global $global_user_login;
+    global $global_user_login, $global_auth_via_cookie;
 
     if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
         http_response_code(405);
@@ -325,29 +393,27 @@ function cplg_require_admin_request() {
         exit();
     }
 
-    if (!isset($global_user_login) || $global_user_login !== true) {
-        http_response_code(403);
+    if (!isset($global_user_login) || $global_user_login !== true || ($global_auth_via_cookie ?? false) !== true) {
+        http_response_code(401);
         echo json_encode(['status' => false, 'message' => 'Unauthorized access.']);
         exit();
     }
 
-    // Same-origin CSRF defense (compatible with normal PipraPay admin AJAX requests).
-    $expected_host = strtolower(preg_replace('/:\d+$/', '', (string)($_SERVER['HTTP_HOST'] ?? '')));
-    foreach (['HTTP_ORIGIN', 'HTTP_REFERER'] as $header) {
-        if (!empty($_SERVER[$header])) {
-            $parsed_host = strtolower((string)(parse_url($_SERVER[$header], PHP_URL_HOST) ?? ''));
-            if ($expected_host !== '' && $parsed_host !== '' && !hash_equals($expected_host, $parsed_host)) {
-                http_response_code(403);
-                echo json_encode(['status' => false, 'message' => 'Cross-origin request rejected.']);
-                exit();
-            }
-            break;
-        }
+    if (function_exists('pp_is_2fa_enabled') && pp_is_2fa_enabled() && function_exists('pp_is_2fa_verified') && !pp_is_2fa_verified()) {
+        http_response_code(403);
+        echo json_encode(['status' => false, 'message' => 'Two-factor authentication required.']);
+        exit();
+    }
+
+    if (function_exists('pp_verify_csrf_request') && !pp_verify_csrf_request()) {
+        http_response_code(403);
+        echo json_encode(['status' => false, 'message' => 'Invalid CSRF token.']);
+        exit();
     }
 }
 
 /**
- * Allow only HTTPS update downloads from trusted official hosts on standard port 443.
+ * Allow only HTTPS update downloads strictly pinned to this plugin's official repo or update server.
  */
 function cplg_is_allowed_update_url($url) {
     $url = trim((string)$url);
@@ -368,14 +434,25 @@ function cplg_is_allowed_update_url($url) {
         return false;
     }
     $host = strtolower($parts['host'] ?? '');
-    $allowed_hosts = [
-        'github.com',
-        'api.github.com',
-        'codeload.github.com',
-        'objects.githubusercontent.com',
-        'wordpress.refat.ovh',
-    ];
-    return in_array($host, $allowed_hosts, true);
+    $path = (string)($parts['path'] ?? '');
+    $repo = CPLG_GITHUB_REPO;
+
+    if ($host === 'github.com' && strpos($path, "/{$repo}/releases/download/") === 0) {
+        return true;
+    }
+    if ($host === 'api.github.com' && strpos($path, "/repos/{$repo}/zipball") === 0) {
+        return true;
+    }
+    if ($host === 'codeload.github.com' && strpos($path, "/{$repo}/") === 0) {
+        return true;
+    }
+    if ($host === 'objects.githubusercontent.com') {
+        return true;
+    }
+    if ($host === 'wordpress.refat.ovh') {
+        return true;
+    }
+    return false;
 }
 
 /**
@@ -401,16 +478,20 @@ function cplg_save_link($data, $id = null, $is_setup = false) {
     $use_system_currency = isset($data['use_system_currency']) ? 'true' : 'false';
     
     if ($use_system_currency === 'true') {
-        $link_currency = isset($global_setting_response['response'][0]['default_currency']) 
-                         ? $global_setting_response['response'][0]['default_currency'] 
+        $link_currency = isset($global_setting_response['response'][0]['default_currency'])
+                         ? (string)$global_setting_response['response'][0]['default_currency']
                          : 'USD';
     } else {
-        $link_currency = trim((string)($data['link_currency'] ?? 'USD'));
+        $requested_currency = trim((string)($data['link_currency'] ?? 'USD'));
+        $valid_currencies = cplg_get_all_currencies();
+        $link_currency = (!empty($valid_currencies) && isset($valid_currencies[$requested_currency]))
+            ? $requested_currency
+            : (isset($global_setting_response['response'][0]['default_currency']) ? (string)$global_setting_response['response'][0]['default_currency'] : 'USD');
     }
 
     $slug = cplg_normalize_slug($data['link_slug'] ?? '');
-    if (empty($slug)) {
-        $slug = 'custom-payment-' . time();
+    if (empty($slug) || (!$is_setup && cplg_is_reserved_slug($slug))) {
+        $slug = 'custom-payment-' . bin2hex(random_bytes(3));
     }
 
     if (!$is_setup) {
@@ -421,23 +502,30 @@ function cplg_save_link($data, $id = null, $is_setup = false) {
         $stmt_check->execute();
         $result_check = $stmt_check->get_result();
         if ($result_check->num_rows > 0) {
-            $slug = $slug . '-' . rand(100, 999);
+            $slug = $slug . '-' . random_int(100, 999);
         }
+        $stmt_check->close();
     }
-    
-    // ---  Validate and sanitize advanced custom fields JSON ---
+
+    // --- Validate and sanitize advanced custom fields JSON ---
+    $allowed_field_types = ['text', 'textarea', 'select', 'checkbox', 'radio'];
     $custom_fields_json = $data['custom_fields_json'] ?? '[]';
-    $custom_fields_decoded = json_decode($custom_fields_json, true);
+    $custom_fields_decoded = json_decode((string)$custom_fields_json, true);
     if (json_last_error() !== JSON_ERROR_NONE || !is_array($custom_fields_decoded)) {
         $custom_fields_json = '[]';
     } else {
         $sanitized_fields = [];
         foreach ($custom_fields_decoded as $field) {
-            if (!empty($field['label']) && !empty($field['type'])) {
+            if (!is_array($field)) {
+                continue;
+            }
+            $ftype = strtolower(trim((string)($field['type'] ?? '')));
+            $flabel = trim((string)($field['label'] ?? ''));
+            if ($flabel !== '' && in_array($ftype, $allowed_field_types, true)) {
                 $sanitized_fields[] = [
-                    'type' => $field['type'],
-                    'label' => trim($field['label']),
-                    'options' => $field['options'] ?? '',
+                    'type' => $ftype,
+                    'label' => substr($flabel, 0, 120),
+                    'options' => is_string($field['options'] ?? '') ? (string)$field['options'] : '',
                     'required' => !empty($field['required']),
                     'enabled' => !empty($field['enabled']),
                 ];
@@ -604,14 +692,20 @@ function cplg_update_htaccess() {
 
     if (file_exists($htaccess_path)) {
         if (is_writable($htaccess_path)) {
+            $lock_path = cplg_get_backup_dir() . 'htaccess.lock';
+            $lock_fp = @fopen($lock_path, 'cb');
+            if ($lock_fp) {
+                @flock($lock_fp, LOCK_EX);
+            }
+
             $backup_path = cplg_get_backup_dir() . 'htaccess.cplg-backup';
             if (!@copy($htaccess_path, $backup_path)) {
                 $htaccess_message = ' Could not create .htaccess backup.';
             }
 
-            $htaccess_content = file_get_contents($htaccess_path);
-            
-            $pattern = "/\n?$marker_start\n.*?\n$marker_end\n?/s";
+            $htaccess_content = (string)file_get_contents($htaccess_path);
+
+            $pattern = "/\n?" . preg_quote($marker_start, '/') . "\n.*?\n" . preg_quote($marker_end, '/') . "\n?/s";
             $htaccess_content = preg_replace($pattern, "\n", $htaccess_content);
             $htaccess_content = trim($htaccess_content);
 
@@ -621,32 +715,41 @@ function cplg_update_htaccess() {
 
                 foreach ($active_links as $link) {
                     $slug = cplg_normalize_slug($link['link_slug']);
-                    if ($slug === '' || !preg_match('/^[a-z0-9_-]+(\/[a-z0-9_-]+)*$/', $slug)) {
+                    if ($slug === '' || cplg_is_reserved_slug($slug) || !preg_match('/^[a-z0-9_-]+(\/[a-z0-9_-]+)*$/', $slug)) {
                         continue;
                     }
-                    
-                    // Rule for success: /slug/success/pp_id
-                    $new_rules[] = "RewriteRule ^{$slug}/success/([a-zA-Z0-9_]+)/?$ {$plugin_path_base}/success.php?slug={$slug}&pp_id=$1 [L,QSA]";
-                    // Rule for cancel: /slug/cancel/pp_id
-                    $new_rules[] = "RewriteRule ^{$slug}/cancel/([a-zA-Z0-9_]+)/?$ {$plugin_path_base}/cancel.php?slug={$slug}&pp_id=$1 [L,QSA]";
-                    // Rule for pending: /slug/pending/pp_id
-                    $new_rules[] = "RewriteRule ^{$slug}/pending/([a-zA-Z0-9_]+)/?$ {$plugin_path_base}/pending.php?slug={$slug}&pp_id=$1 [L,QSA]";
-                    
-                    // Rule for the main link page (MUST BE LAST)
+
+                    $new_rules[] = "RewriteRule ^{$slug}/success/([a-zA-Z0-9_-]+)/?$ {$plugin_path_base}/success.php?slug={$slug}&pp_id=$1 [L,QSA]";
+                    $new_rules[] = "RewriteRule ^{$slug}/cancel/([a-zA-Z0-9_-]+)/?$ {$plugin_path_base}/cancel.php?slug={$slug}&pp_id=$1 [L,QSA]";
+                    $new_rules[] = "RewriteRule ^{$slug}/pending/([a-zA-Z0-9_-]+)/?$ {$plugin_path_base}/pending.php?slug={$slug}&pp_id=$1 [L,QSA]";
                     $new_rules[] = "RewriteRule ^{$slug}/?$ {$plugin_path_base}/link.php?slug={$slug} [L,QSA]";
                 }
-                
-                $new_rules[] = $marker_end;
 
-                $htaccess_content .= "\n\n" . implode("\n", $new_rules) . "\n";
+                $new_rules[] = $marker_end;
+                $block = implode("\n", $new_rules);
+
+                // Insert BEFORE plugin-blocking RewriteRules or ErrorDocument so rules remain reachable
+                $anchor_pos = strpos($htaccess_content, '# Custom error documents');
+                if ($anchor_pos === false) {
+                    $anchor_pos = strpos($htaccess_content, 'RewriteRule ^pp-content/plugins/');
+                }
+                if ($anchor_pos !== false) {
+                    $htaccess_content = rtrim(substr($htaccess_content, 0, $anchor_pos)) . "\n\n" . $block . "\n\n" . ltrim(substr($htaccess_content, $anchor_pos));
+                } else {
+                    $htaccess_content .= "\n\n" . $block . "\n";
+                }
             }
 
-            if (@file_put_contents($htaccess_path, $htaccess_content) !== false) {
+            if (@file_put_contents($htaccess_path, $htaccess_content, LOCK_EX) !== false) {
                 $htaccess_message = ' .htaccess file updated successfully.';
             } else {
                 $htaccess_message = ' Failed to write to .htaccess. Please update it manually.';
             }
 
+            if ($lock_fp) {
+                @flock($lock_fp, LOCK_UN);
+                @fclose($lock_fp);
+            }
         } else {
             $htaccess_message = ' .htaccess file is not writable. Please update it manually.';
         }
@@ -799,13 +902,30 @@ if (isset($_POST['customizable-payment-link-generator-action'])) {
         exit();
     }
 
-    // --- NEW: Install update (with backup) ---
+    // --- Install update (server-verified release source only, never trust arbitrary client URL) ---
     if ($action === 'install_update') {
-        $download_url = trim((string)($_POST['download_url'] ?? ''));
+        $source = strtolower(trim((string)($_POST['source'] ?? '')));
+        $release = null;
+        if ($source === 'github') {
+            $release = cplg_check_for_github_updates();
+        } elseif ($source === 'refat') {
+            $release = cplg_check_for_refat_server_updates();
+        } else {
+            http_response_code(400);
+            echo json_encode(['status' => false, 'message' => 'Invalid update source specified.']);
+            exit();
+        }
 
+        if (!$release || empty($release['new_version']) || !version_compare((string)$release['new_version'], CPLG_CURRENT_VERSION, '>')) {
+            http_response_code(400);
+            echo json_encode(['status' => false, 'message' => 'No newer update is currently available from the selected source.']);
+            exit();
+        }
+
+        $download_url = trim((string)($release['download_url'] ?? ''));
         if (!cplg_is_allowed_update_url($download_url)) {
             http_response_code(400);
-            echo json_encode(['status' => false, 'message' => 'Download URL is not permitted. Only trusted HTTPS update hosts are allowed.']);
+            echo json_encode(['status' => false, 'message' => 'Update download URL is not permitted. Only official HTTPS hosts are allowed.']);
             exit();
         }
 
@@ -820,15 +940,13 @@ if (isset($_POST['customizable-payment-link-generator-action'])) {
         $install_result = cplg_install_update_from_zip($download_url);
 
         if ($install_result === true) {
-            // 3. Success: Delete backup
             @unlink($backup_path);
             echo json_encode(['status' => true, 'message' => 'Update installed successfully.']);
         } else {
-            // 4. Failure: Restore from backup only if live directory was touched
-            if (is_file($backup_path) && (!file_exists(cplg_get_plugin_dir() . '/functions.php'))) {
+            // Restore if live directory appears broken; keep backup on copy failure for manual recovery
+            if (is_file($backup_path) && !file_exists(cplg_get_plugin_dir() . '/functions.php')) {
                 cplg_restore_from_backup($backup_path);
             }
-            @unlink($backup_path);
             echo json_encode(['status' => false, 'message' => 'Update failed: ' . $install_result]);
         }
         exit();
@@ -846,15 +964,16 @@ function cplg_get_all_transactions($search_term = '', $status = '', $start_date 
     $params = [];
     $types = "";
     
-    // Base SQL
-    $sql = "SELECT `pp_id`, `c_name`, `transaction_amount`, `transaction_currency`, `transaction_status`, 
+    // Base SQL using JSON_CONTAINS_PATH so other plugins' text values cannot match
+    $sql = "SELECT `pp_id`, `c_name`, `transaction_amount`, `transaction_currency`, `transaction_status`,
                    `created_at`, `payment_verify_id`, `payment_sender_number`
             FROM `{$db_prefix}transaction`
-            WHERE `transaction_metadata` LIKE '%\"cplg_link_id\"%'";
+            WHERE JSON_VALID(`transaction_metadata`) AND JSON_CONTAINS_PATH(`transaction_metadata`, 'one', '$.cplg_link_id')";
 
     if (!empty($search_term)) {
-        $sql .= " AND (`pp_id` LIKE ? OR `c_name` LIKE ? OR `payment_verify_id` LIKE ? OR `payment_sender_number` LIKE ?)";
-        $search_like = "%{$search_term}%";
+        $escaped_search = addcslashes(substr((string)$search_term, 0, 120), "\\%_");
+        $sql .= " AND (`pp_id` LIKE ? ESCAPE '\\\\' OR `c_name` LIKE ? ESCAPE '\\\\' OR `payment_verify_id` LIKE ? ESCAPE '\\\\' OR `payment_sender_number` LIKE ? ESCAPE '\\\\')";
+        $search_like = "%{$escaped_search}%";
         array_push($params, $search_like, $search_like, $search_like, $search_like);
         $types .= "ssss";
     }
@@ -910,13 +1029,14 @@ function cplg_get_transaction_count($search_term = '', $status = '', $start_date
     $params = [];
     $types = "";
     
-    $sql = "SELECT COUNT(`id`) as total 
-            FROM `{$db_prefix}transaction` 
-            WHERE `transaction_metadata` LIKE '%\"cplg_link_id\"%'";
+    $sql = "SELECT COUNT(`id`) as total
+            FROM `{$db_prefix}transaction`
+            WHERE JSON_VALID(`transaction_metadata`) AND JSON_CONTAINS_PATH(`transaction_metadata`, 'one', '$.cplg_link_id')";
 
     if (!empty($search_term)) {
-        $sql .= " AND (`pp_id` LIKE ? OR `c_name` LIKE ? OR `payment_verify_id` LIKE ? OR `payment_sender_number` LIKE ?)";
-        $search_like = "%{$search_term}%";
+        $escaped_search = addcslashes(substr((string)$search_term, 0, 120), "\\%_");
+        $sql .= " AND (`pp_id` LIKE ? ESCAPE '\\\\' OR `c_name` LIKE ? ESCAPE '\\\\' OR `payment_verify_id` LIKE ? ESCAPE '\\\\' OR `payment_sender_number` LIKE ? ESCAPE '\\\\')";
+        $search_like = "%{$escaped_search}%";
         array_push($params, $search_like, $search_like, $search_like, $search_like);
         $types .= "ssss";
     }
@@ -968,7 +1088,7 @@ function cplg_get_transaction_by_pp_id($pp_id) {
     cplg_get_db();
 
     $sql = "SELECT * FROM `{$db_prefix}transaction`
-            WHERE `pp_id` = ? AND `transaction_metadata` LIKE '%\"cplg_link_id\"%'
+            WHERE `pp_id` = ? AND JSON_VALID(`transaction_metadata`) AND JSON_CONTAINS_PATH(`transaction_metadata`, 'one', '$.cplg_link_id')
             LIMIT 1";
             
     $stmt = $conn->prepare($sql);
@@ -1001,16 +1121,27 @@ function cplg_delete_transactions_bulk($pp_ids) {
         return false;
     }
 
-    // Sanitize all pp_ids. We assume they are strings.
-    $sanitized_ids = array_map('strval', $pp_ids);
-    
-    // Create placeholders for the IN clause
+    // Sanitize and bound pp_ids
+    $sanitized_ids = [];
+    foreach ($pp_ids as $raw_id) {
+        if (!is_string($raw_id) && !is_numeric($raw_id)) continue;
+        $val = trim((string)$raw_id);
+        if (preg_match('/^[a-zA-Z0-9_-]{1,64}$/', $val)) {
+            $sanitized_ids[] = $val;
+        }
+    }
+    $sanitized_ids = array_slice(array_values(array_unique($sanitized_ids)), 0, 100);
+    if (empty($sanitized_ids)) {
+        return false;
+    }
+
     $placeholders = implode(',', array_fill(0, count($sanitized_ids), '?'));
     $types = str_repeat('s', count($sanitized_ids));
 
     $sql = "DELETE FROM `{$db_prefix}transaction`
             WHERE `pp_id` IN ({$placeholders})
-            AND `transaction_metadata` LIKE '%\"cplg_link_id\"%'";
+            AND JSON_VALID(`transaction_metadata`)
+            AND JSON_CONTAINS_PATH(`transaction_metadata`, 'one', '$.cplg_link_id')";
             
     $stmt = $conn->prepare($sql);
     if ($stmt === false) {
@@ -1074,56 +1205,92 @@ function cplg_sync_stock_for_transaction($pp_id) {
     global $conn, $db_prefix;
     cplg_get_db();
 
-    // 1. Get the transaction data
-    $trx = cplg_get_transaction_by_pp_id($pp_id);
+    $conn->begin_transaction();
+    try {
+        $stmt_sel = $conn->prepare("SELECT `transaction_status`, `transaction_metadata`
+                                    FROM `{$db_prefix}transaction`
+                                    WHERE `pp_id` = ?
+                                      AND JSON_VALID(`transaction_metadata`)
+                                      AND JSON_CONTAINS_PATH(`transaction_metadata`, 'one', '$.cplg_link_id')
+                                    LIMIT 1 FOR UPDATE");
+        if (!$stmt_sel) {
+            $conn->rollback();
+            return false;
+        }
+        $stmt_sel->bind_param("s", $pp_id);
+        $stmt_sel->execute();
+        $res = $stmt_sel->get_result();
+        $trx = $res ? $res->fetch_assoc() : null;
+        $stmt_sel->close();
 
-    // 2. Validate the transaction
-    if (!$trx || $trx['transaction_status'] !== 'completed') {
-        return false; // Not completed or not a CPLG transaction
-    }
+        if (!$trx || $trx['transaction_status'] !== 'completed') {
+            $conn->rollback();
+            return false;
+        }
 
-    $metadata = json_decode($trx['transaction_metadata'], true);
-    if (!is_array($metadata)) $metadata = [];
+        $metadata = json_decode((string)$trx['transaction_metadata'], true);
+        if (!is_array($metadata)) {
+            $conn->rollback();
+            return false;
+        }
 
-    // 3. Check if stock is already deducted
-    if (isset($metadata['cplg_stock_deducted']) && $metadata['cplg_stock_deducted'] === true) {
-        return true; // Success: Already processed
-    }
+        if (!empty($metadata['cplg_stock_deducted'])) {
+            $conn->commit();
+            return true;
+        }
 
-    $link_id = $metadata['cplg_link_id'] ?? null;
-    $quantity = $metadata['cplg_quantity'] ?? 0;
+        $link_id = isset($metadata['cplg_link_id']) ? (int)$metadata['cplg_link_id'] : 0;
+        $quantity = isset($metadata['cplg_quantity']) ? (int)$metadata['cplg_quantity'] : 0;
 
-    // 4. Check if this is a stocked item
-    if ($link_id && $quantity > 0) {
-        
-        // 5. This is a stocked item that needs processing. Decrement the stock.
-        $stock_decremented = cplg_decrement_stock($link_id, $quantity);
-        
-        if ($stock_decremented) {
-            // 6. Update the transaction's metadata to prevent double-dipping
-            $metadata['cplg_stock_deducted'] = true;
-            $new_metadata_json = json_encode($metadata);
-            
-            $stmt = $conn->prepare("UPDATE `{$db_prefix}transaction` SET `transaction_metadata` = ? WHERE `pp_id` = ?");
-            if ($stmt) {
-                $stmt->bind_param("ss", $new_metadata_json, $pp_id);
-                $stmt->execute();
-                return true; // Success: Stock processed and flagged
+        if ($link_id > 0 && $quantity > 0) {
+            $table_name = cplg_get_table_name();
+            $stmt_lnk = $conn->prepare("SELECT `total_stock` FROM `{$table_name}` WHERE `id` = ? LIMIT 1 FOR UPDATE");
+            if ($stmt_lnk) {
+                $stmt_lnk->bind_param("i", $link_id);
+                $stmt_lnk->execute();
+                $res_lnk = $stmt_lnk->get_result();
+                $link_row = $res_lnk ? $res_lnk->fetch_assoc() : null;
+                $stmt_lnk->close();
+
+                if ($link_row && (int)$link_row['total_stock'] > 0) {
+                    $stmt_dec = $conn->prepare("UPDATE `{$table_name}` SET `current_stock` = GREATEST(0, `current_stock` - ?) WHERE `id` = ? AND `total_stock` > 0");
+                    if (!$stmt_dec) {
+                        $conn->rollback();
+                        return false;
+                    }
+                    $stmt_dec->bind_param("ii", $quantity, $link_id);
+                    $ok_dec = $stmt_dec->execute();
+                    $stmt_dec->close();
+                    if (!$ok_dec) {
+                        $conn->rollback();
+                        return false;
+                    }
+                }
             }
         }
-    } else {
-        // Not a stocked item, but mark as "processed" to avoid re-checking
-         $metadata['cplg_stock_deducted'] = true; // Not a stocked item, but we've "processed" it
-         $new_metadata_json = json_encode($metadata);
-         $stmt = $conn->prepare("UPDATE `{$db_prefix}transaction` SET `transaction_metadata` = ? WHERE `pp_id` = ?");
-         if ($stmt) {
-             $stmt->bind_param("ss", $new_metadata_json, $pp_id);
-             $stmt->execute();
-             return true; 
-         }
+
+        $metadata['cplg_stock_deducted'] = true;
+        $new_metadata_json = json_encode($metadata);
+        $stmt_upd = $conn->prepare("UPDATE `{$db_prefix}transaction` SET `transaction_metadata` = ? WHERE `pp_id` = ? LIMIT 1");
+        if (!$stmt_upd) {
+            $conn->rollback();
+            return false;
+        }
+        $stmt_upd->bind_param("ss", $new_metadata_json, $pp_id);
+        $ok_upd = $stmt_upd->execute();
+        $stmt_upd->close();
+
+        if (!$ok_upd) {
+            $conn->rollback();
+            return false;
+        }
+        $conn->commit();
+        return true;
+    } catch (Throwable $e) {
+        $conn->rollback();
+        error_log("CPLG Stock Sync Error: " . $e->getMessage());
+        return false;
     }
-    
-    return false;
 }
 
 /**
@@ -1134,17 +1301,16 @@ function cplg_sync_all_unprocessed_stock() {
     global $conn, $db_prefix;
     cplg_get_db();
 
-    // Find CPLG transactions that are 'completed' but do NOT have the 'cplg_stock_deducted:true' flag
     $sql = "SELECT `pp_id` FROM `{$db_prefix}transaction`
             WHERE `transaction_status` = 'completed'
-            AND `transaction_metadata` LIKE '%\"cplg_link_id\"%'
-            AND (`transaction_metadata` NOT LIKE '%\"cplg_stock_deducted\":true%' OR `transaction_metadata` IS NULL)";
-    
+            AND JSON_VALID(`transaction_metadata`)
+            AND JSON_CONTAINS_PATH(`transaction_metadata`, 'one', '$.cplg_link_id')
+            AND (JSON_EXTRACT(`transaction_metadata`, '$.cplg_stock_deducted') IS NULL OR JSON_EXTRACT(`transaction_metadata`, '$.cplg_stock_deducted') != true)";
+
     $result = $conn->query($sql);
-    
+
     if ($result && $result->num_rows > 0) {
-        while($row = $result->fetch_assoc()) {
-            // Call the sync function for each one found
+        while ($row = $result->fetch_assoc()) {
             cplg_sync_stock_for_transaction($row['pp_id']);
         }
     }
@@ -1355,13 +1521,13 @@ function cplg_copy_directory($src, $dst) {
  * Deletes a directory and all its contents.
  */
 function cplg_delete_directory($dir) {
-    if (!file_exists($dir)) { return true; }
-    if (!is_dir($dir)) { return unlink($dir); }
+    if (!file_exists($dir) && !is_link($dir)) { return true; }
+    if (is_link($dir) || !is_dir($dir)) { return @unlink($dir); }
     foreach (scandir($dir) as $item) {
         if ($item == '.' || $item == '..') { continue; }
         if (!cplg_delete_directory($dir . DIRECTORY_SEPARATOR . $item)) { return false; }
     }
-    return rmdir($dir);
+    return @rmdir($dir);
 }
 
 /**
@@ -1371,31 +1537,34 @@ function cplg_create_backup() {
     if (!class_exists('ZipArchive')) {
         return false;
     }
-    
+
     $plugin_dir = cplg_get_plugin_dir();
     $backup_dir = cplg_get_backup_dir();
-    
+
     if (!is_writable($backup_dir)) {
         error_log("CPLG Backup Error: Directory not writable: " . $backup_dir);
         return false;
     }
 
-    $backup_file = $backup_dir . CPLG_PLUGIN_SLUG . '-backup-' . time() . '.zip';
-    
+    $backup_file = $backup_dir . CPLG_PLUGIN_SLUG . '-backup-' . time() . '-' . bin2hex(random_bytes(6)) . '.zip';
+
     $zip = new ZipArchive();
     if ($zip->open($backup_file, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== TRUE) {
         return false;
     }
 
     $files = new RecursiveIteratorIterator(
-        new RecursiveDirectoryIterator($plugin_dir),
+        new RecursiveDirectoryIterator($plugin_dir, FilesystemIterator::SKIP_DOTS),
         RecursiveIteratorIterator::LEAVES_ONLY
     );
 
     foreach ($files as $name => $file) {
-        if (!$file->isDir()) {
-            $filePath = $file->getRealPath();
-            $relativePath = substr($filePath, strlen($plugin_dir) + 1);
+        if ($file->isLink() || $file->isDir()) {
+            continue;
+        }
+        $filePath = $file->getRealPath();
+        if ($filePath !== false) {
+            $relativePath = substr($filePath, strlen(realpath($plugin_dir)) + 1);
             $zip->addFile($filePath, $relativePath);
         }
     }

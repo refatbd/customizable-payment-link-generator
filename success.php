@@ -1,49 +1,64 @@
 <?php
+define('pp_allowed_access', true);
+define('pp_skip_model_dispatch', true);
+
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: SAMEORIGIN');
+header('Cache-Control: no-store, no-cache, must-revalidate');
+
 // Load PipraPay environment
-if (file_exists(__DIR__."/../../../../pp-config.php")) {
-    if (file_exists(__DIR__.'/../../../../pp-include/pp-controller.php')) {
-        include_once(__DIR__."/../../../../pp-include/pp-controller.php");
+$pp_root = dirname(__DIR__, 4);
+if (file_exists($pp_root . "/pp-config.php")) {
+    if (file_exists($pp_root . '/maintenance.lock')) {
+        die('System is under maintenance. Please try again later.');
     }
+    require_once $pp_root . "/pp-config.php";
+    if (file_exists($pp_root . '/pp-include/pp-controller.php')) {
+        include_once $pp_root . "/pp-include/pp-controller.php";
+    }
+} else {
+    exit('Configuration file not found.');
 }
 // Include the plugin's functions file
 require_once __DIR__ . '/functions.php';
 
 // Get transaction details
 $raw_pp_id = $_GET['pp_id'] ?? null;
-$pp_id = (is_string($raw_pp_id) && preg_match('/^[a-zA-Z0-9_-]+$/', $raw_pp_id)) ? $raw_pp_id : null;
+$raw_token = $_GET['t'] ?? '';
+$pp_id = (is_string($raw_pp_id) && preg_match('/^[a-zA-Z0-9_-]{1,64}$/', $raw_pp_id)) ? $raw_pp_id : null;
+$token_valid = ($pp_id !== null) && cplg_verify_view_token($pp_id, $raw_token);
 $transaction_details = null;
 $settings = null;
 $link_id = null;
-$transaction_status = null; // Store status
+$transaction_status = null;
 
 if ($pp_id) {
     $transaction = pp_get_transation($pp_id);
     if (isset($transaction['response'][0])) {
         $t = $transaction['response'][0];
-        $transaction_status = $t['transaction_status']; // Get status
+        $transaction_status = strtolower((string)($t['transaction_status'] ?? ''));
 
         $metadata = isset($t['transaction_metadata']) ? json_decode($t['transaction_metadata'], true) : [];
         if (!is_array($metadata)) $metadata = [];
         $link_id = $metadata['cplg_link_id'] ?? null;
 
-        // --- Sync stock for this transaction ---
-        // This function is safe and checks status/flags internally.
-        // It handles both immediate success and view-after-manual-approval.
-        cplg_sync_stock_for_transaction($pp_id);
-
-        $transaction_details = [
-            'amount' => htmlspecialchars($t['transaction_amount']),
-            'currency' => htmlspecialchars($t['transaction_currency']),
-            'customer_name' => htmlspecialchars($t['c_name']),
-            'payment_method' => htmlspecialchars(!empty($t['payment_method']) && $t['payment_method'] !== '--' ? $t['payment_method'] : ($metadata['payment_method'] ?? 'N/A')),
-            'sender_number' => htmlspecialchars(!empty($t['payment_sender_number']) && $t['payment_sender_number'] !== '--' ? $t['payment_sender_number'] : ($metadata['sender_number'] ?? $metadata['phone'] ?? 'N/A')),
-            'date' => htmlspecialchars($t['created_at'] ? date("d M Y, h:i A", strtotime($t['created_at'])) : 'N/A'),
-            'payment_id' => htmlspecialchars($t['pp_id'] ?? 'N/A'),
-            'gateway_trx_id' => htmlspecialchars($t['payment_verify_id'] ?? 'N/A')
-        ];
+        if ($transaction_status === 'completed') {
+            cplg_sync_stock_for_transaction($pp_id);
+            if ($token_valid) {
+                $transaction_details = [
+                    'amount' => htmlspecialchars((string)$t['transaction_amount'], ENT_QUOTES, 'UTF-8'),
+                    'currency' => htmlspecialchars((string)$t['transaction_currency'], ENT_QUOTES, 'UTF-8'),
+                    'customer_name' => htmlspecialchars((string)$t['c_name'], ENT_QUOTES, 'UTF-8'),
+                    'payment_method' => htmlspecialchars((string)(!empty($t['payment_method']) && $t['payment_method'] !== '--' ? $t['payment_method'] : ($metadata['payment_method'] ?? 'N/A')), ENT_QUOTES, 'UTF-8'),
+                    'sender_number' => htmlspecialchars((string)(!empty($t['payment_sender_number']) && $t['payment_sender_number'] !== '--' ? $t['payment_sender_number'] : ($metadata['sender_number'] ?? $metadata['phone'] ?? 'N/A')), ENT_QUOTES, 'UTF-8'),
+                    'date' => htmlspecialchars(!empty($t['created_at']) ? date("d M Y, h:i A", strtotime($t['created_at'])) : 'N/A', ENT_QUOTES, 'UTF-8'),
+                    'payment_id' => htmlspecialchars((string)($t['pp_id'] ?? 'N/A'), ENT_QUOTES, 'UTF-8'),
+                    'gateway_trx_id' => htmlspecialchars((string)($t['payment_verify_id'] ?? 'N/A'), ENT_QUOTES, 'UTF-8')
+                ];
+            }
+        }
     }
 }
-
 
 if ($link_id) {
     $settings = cplg_get_link_settings($link_id);
@@ -52,34 +67,44 @@ if (!$settings) {
     $settings = cplg_get_default_link();
 }
 
+$base_url = pp_get_site_url() . "/pp-content/plugins/modules/customizable-payment-link-generator/";
+$token_suffix_pretty = ($raw_token !== '' && is_string($raw_token)) ? '?t=' . rawurlencode($raw_token) : '';
+$token_suffix_plain = ($raw_token !== '' && is_string($raw_token)) ? '&t=' . rawurlencode($raw_token) : '';
+$slug_url_part = trim((string)($settings['link_slug'] ?? ''), '/');
+
 if ($transaction_status === 'pending') {
-    $pending_url = '';
-    if ($settings['pretty_link_enabled'] === 'true') {
-        $slug_url_part = trim($settings['link_slug'], '/');
-        $pending_url = pp_get_site_url() . "/{$slug_url_part}/pending/" . $pp_id;
-    } else {
-        $base_url = pp_get_site_url() . "/pp-content/plugins/modules/customizable-payment-link-generator/";
-        $pending_url = $base_url . "pending.php?pp_id=" . $pp_id;
-    }
+    $pending_url = ($settings['pretty_link_enabled'] === 'true' && $slug_url_part !== '')
+        ? pp_get_site_url() . "/{$slug_url_part}/pending/" . rawurlencode((string)$pp_id) . $token_suffix_pretty
+        : $base_url . "pending.php?pp_id=" . rawurlencode((string)$pp_id) . $token_suffix_plain;
     header("Location: " . $pending_url);
     exit();
 }
 
+if (in_array($transaction_status, ['failed', 'cancelled', 'canceled', 'refunded'], true)) {
+    $cancel_url = ($settings['pretty_link_enabled'] === 'true' && $slug_url_part !== '')
+        ? pp_get_site_url() . "/{$slug_url_part}/cancel/" . rawurlencode((string)$pp_id) . $token_suffix_pretty
+        : $base_url . "cancel.php?pp_id=" . rawurlencode((string)$pp_id) . $token_suffix_plain;
+    header("Location: " . $cancel_url);
+    exit();
+}
+
+$payment_link = $base_url . 'link.php?slug=' . rawurlencode((string)($settings['link_slug'] ?? ''));
+if ($settings['pretty_link_enabled'] === 'true' && $slug_url_part !== '') {
+    $payment_link = pp_get_site_url() . '/' . $slug_url_part;
+}
+$payment_link_esc = htmlspecialchars($payment_link, ENT_QUOTES, 'UTF-8');
+
+// Refuse to render success or redirect unless transaction is genuinely completed
+if ($transaction_status !== 'completed') {
+    header("Location: " . $payment_link);
+    exit();
+}
 
 $safe_redirect_url = cplg_sanitize_http_url($settings['redirect_url'] ?? '');
 if ($safe_redirect_url !== '') {
     header("Location: " . $safe_redirect_url);
     exit();
 }
-
-
-
-$payment_link = pp_get_site_url() . '/pp-content/plugins/modules/customizable-payment-link-generator/link.php?slug=' . rawurlencode($settings['link_slug']);
-if ($settings['pretty_link_enabled'] === 'true' && !empty($settings['link_slug'])) {
-    $payment_link = pp_get_site_url() . '/' . trim($settings['link_slug'], '/');
-}
-$payment_link_esc = htmlspecialchars($payment_link, ENT_QUOTES, 'UTF-8');
-
 ?>
 <!DOCTYPE html>
 <html lang="en">

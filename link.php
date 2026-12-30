@@ -1,13 +1,20 @@
 <?php
+define('pp_allowed_access', true);
+define('pp_skip_model_dispatch', true);
+
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: SAMEORIGIN');
+header('Referrer-Policy: strict-origin-when-cross-origin');
+
 // Standard PipraPay loader to ensure the environment is ready
-if (file_exists(__DIR__."/../../../../pp-config.php")) {
-    if (file_exists(__DIR__.'/../../../../maintenance.lock')) {
+$pp_root = dirname(__DIR__, 4);
+if (file_exists($pp_root . "/pp-config.php")) {
+    if (file_exists($pp_root . '/maintenance.lock')) {
         die('System is under maintenance. Please try again later.');
     } else {
-        // Include core files
-        if (file_exists(__DIR__.'/../../../../pp-include/pp-controller.php')) { include_once(__DIR__."/../../../../pp-include/pp-controller.php"); }
-        if (file_exists(__DIR__.'/../../../../pp-include/pp-model.php')) { include_once(__DIR__."/../../../../pp-include/pp-model.php"); }
-        if (file_exists(__DIR__.'/../../../../pp-include/pp-view.php')) { include_once(__DIR__.'/../../../../pp-include/pp-view.php'); }
+        require_once $pp_root . "/pp-config.php";
+        if (file_exists($pp_root . '/pp-include/pp-controller.php')) { include_once $pp_root . "/pp-include/pp-controller.php"; }
+        if (file_exists($pp_root . '/pp-include/pp-model.php')) { include_once $pp_root . "/pp-include/pp-model.php"; }
     }
 } else {
     exit('Configuration file not found.');
@@ -42,8 +49,9 @@ global $global_setting_response; // Make the global settings variable available
 
 // Correctly determine the currency
 $currency = $settings['use_system_currency'] === 'true' && isset($global_setting_response['response'][0]['default_currency'])
-            ? htmlspecialchars($global_setting_response['response'][0]['default_currency'])
-            : htmlspecialchars($settings['link_currency']);
+            ? htmlspecialchars((string)$global_setting_response['response'][0]['default_currency'], ENT_QUOTES, 'UTF-8')
+            : htmlspecialchars((string)$settings['link_currency'], ENT_QUOTES, 'UTF-8');
+$cplg_csrf_token = cplg_get_public_csrf_token($settings['link_slug'] ?? 'default');
 
 
 // --- Reusable "Disabled" Page Function ---
@@ -131,7 +139,7 @@ if ($is_sold_out) {
 
 
 // --- POST Request Handling ---
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     global $conn, $db_prefix;
     
     $errors = [];
@@ -139,41 +147,53 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $amount = 0;
     $quantity = 1;
 
+    $client_ip = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+    if (function_exists('pp_rate_limit_check') && !pp_rate_limit_check('cplg_pay|' . $client_ip . '|' . ($settings['id'] ?? '0'), 15, 60)) {
+        http_response_code(429);
+        $errors[] = 'Too many payment requests. Please wait a minute and try again.';
+    }
+
+    if (!cplg_verify_public_csrf_token($settings['link_slug'] ?? 'default', $_POST['cplg_csrf_token'] ?? '')) {
+        $errors[] = 'Your session expired. Please refresh the page and try again.';
+    }
+
     //  Validate Custom Fields (Advanced) ---
     if (!empty($settings['custom_fields']) && $settings['custom_fields'] !== '[]') {
         $fields = json_decode($settings['custom_fields'], true);
         if (is_array($fields)) {
             foreach ($fields as $field) {
-                // Only validate enabled fields
-                if (empty($field['enabled'])) {
+                if (empty($field['enabled']) || !is_array($field)) {
                     continue;
                 }
                 
-                // Create a stable field name
-                $field_name = 'cplg_custom_' . preg_replace('/[^a-z0-9_]/', '', strtolower(str_replace(' ', '_', $field['label'])));
-                $label = htmlspecialchars($field['label']);
+                $field_name = 'cplg_custom_' . preg_replace('/[^a-z0-9_]/', '', strtolower(str_replace(' ', '_', (string)($field['label'] ?? ''))));
+                $label = htmlspecialchars((string)($field['label'] ?? ''), ENT_QUOTES, 'UTF-8');
                 
-                if ($field['type'] === 'checkbox') {
-                    // Checkbox can be an array
+                if (($field['type'] ?? '') === 'checkbox') {
                     $value = $_POST[$field_name] ?? [];
-                    if (!is_array($value)) { $value = [$value]; } // Ensure it's an array
+                    if (!is_array($value)) { $value = is_string($value) ? [$value] : []; }
                     
                     $sanitized_value = [];
                     foreach ($value as $v) {
-                        $sanitized_value[] = htmlspecialchars($v, ENT_QUOTES, 'UTF-8');
+                        if (is_string($v)) {
+                            $trimmed = trim($v);
+                            if ($trimmed !== '') {
+                                $sanitized_value[] = htmlspecialchars($trimmed, ENT_QUOTES, 'UTF-8');
+                            }
+                        }
                     }
                     
-                    if ($field['required'] && empty($sanitized_value)) {
+                    if (!empty($field['required']) && empty($sanitized_value)) {
                         $errors[] = $label . ' is required.';
                     }
                     $custom_field_data[$label] = $sanitized_value;
 
                 } else {
-                    // All other fields (text, textarea, select, radio)
-                    $value = filter_input(INPUT_POST, $field_name, FILTER_DEFAULT);
+                    $raw_val = $_POST[$field_name] ?? '';
+                    $value = is_string($raw_val) ? trim($raw_val) : '';
                     $sanitized_value = htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
                     
-                    if ($field['required'] && empty($sanitized_value)) {
+                    if (!empty($field['required']) && $value === '') {
                         $errors[] = $label . ' is required.';
                     }
                     $custom_field_data[$label] = $sanitized_value;
@@ -186,12 +206,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($settings['amount_mode'] === 'fixed') {
         $base_amount = (float)$settings['fixed_amount'];
         
-        //  Validate Quantity & Stock ---
         if ($settings['allow_quantity'] === 'true') {
-            $quantity = filter_input(INPUT_POST, 'quantity', FILTER_SANITIZE_NUMBER_INT);
-            $quantity = (int)$quantity;
+            $raw_qty = $_POST['quantity'] ?? '0';
+            $qty_valid = filter_var($raw_qty, FILTER_VALIDATE_INT);
+            $quantity = ($qty_valid !== false) ? (int)$qty_valid : 0;
 
-            if ($quantity <= 0) {
+            if ($quantity <= 0 || $quantity > 100000) {
                 $errors[] = 'Quantity must be at least 1.';
             }
 
@@ -203,18 +223,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
         
-        $amount = $base_amount * $quantity;
+        $amount = round($base_amount * $quantity, 2);
+        if (!is_finite($amount) || $amount <= 0) {
+            $errors[] = 'Invalid payment amount configuration.';
+        }
 
     } else {
-        // Custom Amount Mode
-        $amount = filter_input(INPUT_POST, 'amount', FILTER_SANITIZE_NUMBER_FLOAT, FILTER_FLAG_ALLOW_FRACTION);
+        $raw_amount = isset($_POST['amount']) && is_string($_POST['amount']) ? trim($_POST['amount']) : '';
+        $validated_amount = filter_var($raw_amount, FILTER_VALIDATE_FLOAT);
         $min = (float)$settings['min_amount'];
         $max = (float)$settings['max_amount'];
 
-        if (empty($amount) || !is_numeric($amount) || (float)$amount <= 0) {
+        if ($validated_amount === false || !is_finite((float)$validated_amount) || (float)$validated_amount <= 0) {
             $errors[] = 'Invalid amount provided.';
         } else {
-            $amount = (float)$amount;
+            $amount = round((float)$validated_amount, 2);
+            if ($amount <= 0) {
+                $errors[] = 'Invalid amount provided.';
+            }
             if ($min > 0 && $amount < $min) {
                 $errors[] = 'Amount must be at least ' . $min . ' ' . $currency;
             }
@@ -225,22 +251,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     // 3. Validate Standard Fields
-    $name = $settings['show_name_mode'] !== 'disabled' ? filter_input(INPUT_POST, 'name', FILTER_DEFAULT) : 'Customer';
-    $email_or_phone = $settings['show_contact_mode'] !== 'disabled' ? filter_input(INPUT_POST, 'email_or_phone', FILTER_DEFAULT) : '';
+    $raw_name = $_POST['name'] ?? '';
+    $raw_contact = $_POST['email_or_phone'] ?? '';
+    $name = $settings['show_name_mode'] !== 'disabled' ? (is_string($raw_name) ? trim($raw_name) : '') : 'Customer';
+    $email_or_phone = $settings['show_contact_mode'] !== 'disabled' ? (is_string($raw_contact) ? trim($raw_contact) : '') : '';
 
-    if ($settings['show_name_mode'] === 'required' && empty($name)) {
+    if ($settings['show_name_mode'] === 'required' && $name === '') {
         $errors[] = 'Full Name is required.';
     }
-    if ($settings['show_contact_mode'] === 'required' && empty($email_or_phone)) {
+    if ($settings['show_contact_mode'] === 'required' && $email_or_phone === '') {
         $errors[] = 'Email or Mobile is required.';
     }
 
 
     if (!empty($errors)) {
-        // Display errors instead of dying
         $error_html = "<ul>";
         foreach ($errors as $error) {
-            $error_html .= "<li>" . $error . "</li>";
+            $error_html .= "<li>" . htmlspecialchars((string)$error, ENT_QUOTES, 'UTF-8') . "</li>";
         }
         $error_html .= "</ul>";
         
@@ -251,33 +278,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $c_email_mobile = $email_or_phone;
         $sender_number = filter_var($email_or_phone, FILTER_VALIDATE_EMAIL) ? '--' : $email_or_phone;
 
-        $pp_id = rand(100000000, 9999999999);
-        $product_name = $settings['link_title'];
-        $product_desc = $settings['link_description'];
+        $pp_id = 'cplg_' . bin2hex(random_bytes(8));
+        $view_token = cplg_get_view_token($pp_id);
+        $product_name = (string)$settings['link_title'];
+        $product_desc = (string)$settings['link_description'];
         
-        //  Add quantity to metadata ---
         $metadata = [
-            'invoiceid' => 'cplg_'.uniqid(),
-            'cplg_link_id' => $settings['id'], // Store the ID of the link being used
-            'cplg_quantity' => $quantity, // Store the quantity
+            'invoiceid' => 'cplg_' . bin2hex(random_bytes(6)),
+            'cplg_link_id' => (int)$settings['id'],
+            'cplg_quantity' => (int)$quantity,
             'custom_fields' => $custom_field_data
         ];
         $metadata_json = json_encode($metadata);
 
         $base_url = pp_get_site_url() . "/pp-content/plugins/modules/customizable-payment-link-generator/";
-        $webhook_url = $base_url . "ipn.php?pp_id=" . $pp_id; // IPN should not be a pretty link.
+        $webhook_url = '--';
+        $token_qs = $view_token !== '' ? ('t=' . rawurlencode($view_token)) : '';
         
-        $redirect_url = '';
-        $cancel_url = '';
-
         if ($settings['pretty_link_enabled'] === 'true') {
-            $slug_url_part = trim($settings['link_slug'], '/');
-            $redirect_url = pp_get_site_url() . "/{$slug_url_part}/success/" . $pp_id;
-            $cancel_url = pp_get_site_url() . "/{$slug_url_part}/cancel/" . $pp_id;
+            $slug_url_part = trim((string)$settings['link_slug'], '/');
+            $suffix = $token_qs !== '' ? ('?' . $token_qs) : '';
+            $redirect_url = pp_get_site_url() . "/{$slug_url_part}/success/" . $pp_id . $suffix;
+            $cancel_url = pp_get_site_url() . "/{$slug_url_part}/cancel/" . $pp_id . $suffix;
         } else {
-            //  Fallback to non-pretty URLs ---
-            $redirect_url = $base_url . "success.php?pp_id=" . $pp_id;
-            $cancel_url = $base_url . "cancel.php?pp_id=" . $pp_id;
+            $suffix = $token_qs !== '' ? ('&' . $token_qs) : '';
+            $redirect_url = $base_url . "success.php?pp_id=" . rawurlencode($pp_id) . $suffix;
+            $cancel_url = $base_url . "cancel.php?pp_id=" . rawurlencode($pp_id) . $suffix;
         }
 
         $sql = "INSERT INTO `{$db_prefix}transaction` (
@@ -291,22 +317,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $stmt = $conn->prepare($sql);
         if ($stmt === false) {
-            die("Error preparing statement: " . $conn->error);
+            error_log("CPLG SQL Prepare Error: " . $conn->error);
+            http_response_code(500);
+            die("Unable to initialize payment right now.");
         }
 
+        $raw_currency = $settings['use_system_currency'] === 'true' && isset($global_setting_response['response'][0]['default_currency'])
+            ? (string)$global_setting_response['response'][0]['default_currency']
+            : (string)$settings['link_currency'];
+
         $stmt->bind_param(
-            "ssssdsssssss", 
+            "ssssdsssssss",
             $pp_id, $name, $c_email_mobile, $sender_number,
-            $amount, $currency, $redirect_url, $cancel_url, $webhook_url,
+            $amount, $raw_currency, $redirect_url, $cancel_url, $webhook_url,
             $metadata_json, $product_name, $product_desc
         );
 
         if ($stmt->execute()) {
-            $payment_page_url = pp_get_site_url() . "/payment/" . $pp_id;
+            $payment_page_url = pp_get_site_url() . "/payment/" . rawurlencode($pp_id);
             header("Location: " . $payment_page_url);
             exit();
         } else {
-            die("Error creating transaction: " . $stmt->error);
+            error_log("CPLG SQL Execute Error: " . $stmt->error);
+            http_response_code(500);
+            die("Error creating transaction.");
         }
     }
 }
@@ -428,6 +462,7 @@ if ($settings['amount_mode'] === 'custom') {
             <p class="card-subtitle"><?php echo htmlspecialchars(stripslashes($settings['link_description'])); ?></p>
             
             <form method="post" action="" id="paymentForm">
+                <input type="hidden" name="cplg_csrf_token" value="<?php echo htmlspecialchars($cplg_csrf_token, ENT_QUOTES, 'UTF-8'); ?>">
                 
                 <?php if ($settings['amount_mode'] === 'fixed'): ?>
                     <input type="hidden" id="base_amount" value="<?php echo $initial_amount; ?>">
@@ -577,8 +612,8 @@ if ($settings['amount_mode'] === 'custom') {
             
             const totalDueEl = document.getElementById('totalDue');
             const payButton = document.getElementById('payButton');
-            const currency = <?php echo json_encode($currency); ?>;
-            const amountMode = <?php echo json_encode($settings['amount_mode']); ?>;
+            const currency = <?php echo json_encode(html_entity_decode($currency, ENT_QUOTES, 'UTF-8'), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
+            const amountMode = <?php echo json_encode((string)$settings['amount_mode'], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
 
             let currentBaseAmount = <?php echo $initial_amount; ?>;
             let currentQuantity = 1;
